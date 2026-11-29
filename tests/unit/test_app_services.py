@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import time
 from pathlib import Path
 
@@ -393,6 +394,24 @@ def test_loopback_binding_and_token_auth(tmp_path: Path) -> None:
             auth_token="secret-token-123",
             unsafe_allow_remote=True,
         )
+
+
+def test_gateway_bind_does_not_require_reverse_dns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ReceiptStore(tmp_path / "gateway_bind.db")
+    boundary = Boundary(policy=load_policy_yaml(_test_policy()), receipt_store=store)
+
+    def fail_reverse_lookup(_host: str) -> str:
+        raise AssertionError("gateway binding must not perform reverse DNS")
+
+    monkeypatch.setattr(socket, "getfqdn", fail_reverse_lookup)
+    server = create_gateway_server(boundary, host="127.0.0.1", port=0)
+    try:
+        assert server.server_name == "127.0.0.1"
+        assert server.server_port == server.server_address[1]
+    finally:
+        server.server_close()
 
 
 def test_export_audit_bundle(tmp_path: Path) -> None:

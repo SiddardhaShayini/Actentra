@@ -18,6 +18,7 @@ from enum import StrEnum
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -2137,6 +2138,11 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
 
 class ActentraHTTPServer(ThreadingHTTPServer):
     """Threading HTTPServer for Actentra gateway with persistence, TLS, and scoped executors."""
+
+    def server_bind(self) -> None:
+        TCPServer.server_bind(self)
+        self.server_name = str(self.server_address[0])
+        self.server_port = self.server_address[1]
 
     def __init__(
         self,
