@@ -61,9 +61,43 @@ rules:
     res = boundary.execute(
         tool="fs.read",
         verb="read",
-        resource=r"path:C:\work\a.txt",
+        resource=f"path:{(tmp_path / 'a.txt').resolve().as_posix()}",
         fn=inject_and_call,
     )
     assert res == "authenticated:10"
     assert "s3cr3t_val" not in db_path.read_bytes().decode("latin-1")
     assert verify_log(db_path).ok is True
+
+
+def test_dpapi_rejects_non_windows_platforms(monkeypatch: pytest.MonkeyPatch) -> None:
+    for plat in ("linux", "darwin"):
+        monkeypatch.setattr(sys, "platform", plat)
+        with pytest.raises(SecretsError, match="only supported on Windows"):
+            dpapi_protect(b"secret")
+        with pytest.raises(SecretsError, match="only supported on Windows"):
+            dpapi_unprotect(b"ciphertext")
+
+
+def test_secrets_module_imports_cleanly_on_posix_without_windll() -> None:
+    import subprocess
+
+    for plat in ("linux", "darwin"):
+        code = (
+            "import ctypes, sys, urllib.request\n"
+            f"sys.platform = {plat!r}\n"
+            "def fail_windll(*_a, **_kw):\n"
+            "    raise AssertionError('WinDLL must not be called on POSIX')\n"
+            "ctypes.WinDLL = fail_windll\n"
+            "import actentra.secrets as sec\n"
+            "assert not hasattr(sec, '_DataBlob')\n"
+            "b = sec.SecretsBroker({'K': 'V'})\n"
+            "assert b.get_secret('K') == 'V'\n"
+        )
+        proc = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"plat={plat}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

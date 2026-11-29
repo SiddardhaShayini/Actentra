@@ -15,7 +15,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from actentra.boundary import Boundary
 from actentra_core.canonicalize import CanonicalizationError, canonicalize_windows_path
@@ -43,7 +43,7 @@ _WIN_ERROR_PATH_NOT_FOUND = 3
 _WIN_ERROR_ALREADY_EXISTS = 183
 
 
-if sys.platform == "win32":
+if TYPE_CHECKING or sys.platform == "win32":
     from ctypes import wintypes
 
     class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
@@ -60,6 +60,8 @@ if sys.platform == "win32":
             ("nFileIndexLow", wintypes.DWORD),
         ]
 
+
+if sys.platform == "win32":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
     _kernel32.CreateFileW.argtypes = [
