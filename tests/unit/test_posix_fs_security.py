@@ -147,6 +147,40 @@ def test_symlink_escapes_post_resolution_and_nested(tmp_path: Path) -> None:
     assert verify_log(db_path, verify_envelopes=True).ok is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX dir_fd listing semantics")
+def test_posix_list_skips_entry_removed_after_directory_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    entry = ws / "raced.txt"
+    entry.write_text("temporary", encoding="utf-8")
+
+    executor = LocalFSExecutor(ws)
+    env = build_envelope(
+        tool="fs.list",
+        verb="read",
+        resource=f"path:{executor.workspace_root}",
+    )
+    real_stat = os.stat
+    removed = False
+
+    def remove_listed_entry(path: str, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal removed
+        dir_fd = kwargs.get("dir_fd")
+        if path == entry.name and dir_fd is not None and not removed:
+            removed = True
+            os.unlink(path, dir_fd=dir_fd)
+            raise FileNotFoundError(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", remove_listed_entry)
+    result = executor.execute(env, _allow_decision(env))
+
+    assert removed is True
+    assert result == []
+
+
 def test_verifier_rejects_symlink_swap(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()

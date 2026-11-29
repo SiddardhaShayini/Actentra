@@ -21,6 +21,7 @@ from actentra_core.receipts import ReceiptStore
 from actentra_executors.verifiers import WorkspaceFileVerifier
 from actentra_gateway.http_service import ActentraHTTPHandler
 from actentra_gateway.services import AppServices, ExecutorRegistry
+from tests.path_helpers import native_absolute_path
 
 runner = CliRunner()
 
@@ -72,7 +73,7 @@ def _dispatch_handler(
 def test_observation_record_integrity_and_hashing() -> None:
     """ObservationRecord binds its fields cryptographically to detect tampering."""
     obs = build_observation(
-        subject_resource="path:C:/work/test.txt",
+        subject_resource=f"path:{native_absolute_path('work/test.txt')}",
         claim="exists",
         status="verified",
         verifier_id="actentra.verifier.fs.v1",
@@ -107,7 +108,7 @@ def test_observation_record_integrity_and_hashing() -> None:
 def test_observation_freshness_and_expiry() -> None:
     """Observations have explicit freshness bounds."""
     obs = build_observation(
-        subject_resource="path:C:/work/data.json",
+        subject_resource=f"path:{native_absolute_path('work/data.json')}",
         claim="exists",
         status="verified",
         verifier_id="actentra.verifier.fs.v1",
@@ -173,7 +174,7 @@ def test_sqlite_persistence_and_restart(tmp_path: Path) -> None:
     store1 = ReceiptStore(db_path)
 
     obs1 = build_observation(
-        subject_resource="path:C:/app/config.yaml",
+        subject_resource=f"path:{native_absolute_path('app/config.yaml')}",
         claim="exists",
         status="verified",
         verifier_id="actentra.verifier.fs.v1",

@@ -11,6 +11,7 @@ from actentra_core.envelope import build_envelope
 from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_core.verdict import Verdict
+from tests.path_helpers import native_absolute_path
 
 
 def test_session_budget_actions_capping(tmp_path: Path) -> None:
@@ -130,7 +131,7 @@ rules:
     boundary.execute(
         tool="fs.write",
         verb="write",
-        resource="path:C:/work/part1.txt",
+        resource=f"path:{native_absolute_path('work/part1.txt')}",
         params={"content": "A" * 60},
         fn=lambda _env, _dec: 60,
     )
@@ -140,7 +141,7 @@ rules:
         boundary.execute(
             tool="fs.write",
             verb="write",
-            resource="path:C:/work/part2.txt",
+            resource=f"path:{native_absolute_path('work/part2.txt')}",
             params={"content": "B" * 50},
             fn=lambda _env, _dec: 50,
         )

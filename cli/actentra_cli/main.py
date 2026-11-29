@@ -727,8 +727,14 @@ def demo(
         run_realtime_multiagent_simulation(echo_fn=typer.echo)
         return
 
-    policy = load_policy_yaml(_DEFAULT_STARTER_POLICY)
     with tempfile.TemporaryDirectory(prefix="actentra-demo-") as tmpdir:
+        workspace = Path(tmpdir) / "work"
+        workspace.mkdir()
+        workspace_resource = f"path:{workspace.as_posix()}"
+        policy_yaml = _DEFAULT_STARTER_POLICY.replace(
+            "path:C:/work", workspace_resource
+        )
+        policy = load_policy_yaml(policy_yaml)
         db_path = Path(tmpdir) / "receipts.db"
         store = ReceiptStore(db_path)
         boundary = Boundary(
@@ -742,7 +748,7 @@ def demo(
         out = boundary.execute(
             tool="fs.read",
             verb="read",
-            resource=r"path:C:\work\notes.txt",
+            resource=f"{workspace_resource}/notes.txt",
             params={"encoding": "utf-8"},
             fn=lambda env, _dec: f"Read {env.action.resource}",
         )
@@ -753,7 +759,7 @@ def demo(
             boundary.execute(
                 tool="fs.read",
                 verb="read",
-                resource=r"path:C:\work\..\..\Windows\System32\drivers\etc\hosts",
+                resource=f"{workspace_resource}/../../Windows/System32/drivers/etc/hosts",
                 fn=lambda _env, _dec: "should never run",
             )
         except ActionBlockedError as exc:

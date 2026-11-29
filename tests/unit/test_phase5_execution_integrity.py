@@ -31,6 +31,7 @@ from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptError, ReceiptStore
 from actentra_executors.verifiers import WorkspaceFileVerifier
 from actentra_gateway.services import AppServices, ExecutorRegistry
+from tests.path_helpers import native_absolute_path
 
 _POLICY_YAML = """\
 version: 1
@@ -90,7 +91,7 @@ def test_authorized_execution_context_integrity() -> None:
         crossing_id="crossing-123",
         tool="fs.write",
         verb="write",
-        resource="path:C:/data/file.txt",
+        resource=f"path:{native_absolute_path('data/file.txt')}",
         params={"content": "secure-data"},
         principal_id="principal-alice",
         executor_id="executor-fs-1",
@@ -99,7 +100,7 @@ def test_authorized_execution_context_integrity() -> None:
         required_postconditions=[
             PostconditionSpec(
                 claim="digest_match",
-                resource="path:C:/data/file.txt",
+                resource=f"path:{native_absolute_path('data/file.txt')}",
                 expected_digest="sha256:abc",
             )
         ],
@@ -137,7 +138,7 @@ def test_generic_string_claims_unconditionally_rejected() -> None:
             validate_postcondition_semantics(
                 tool="fs.write",
                 verb="write",
-                resource="path:C:/data/file.txt",
+                resource=f"path:{native_absolute_path('data/file.txt')}",
                 claim=bad_claim,
             )
 
@@ -148,7 +149,7 @@ def test_weak_exists_claim_rejected_on_write_in_strict_mode() -> None:
         validate_postcondition_semantics(
             tool="fs.write",
             verb="write",
-            resource="path:C:/data/file.txt",
+            resource=f"path:{native_absolute_path('data/file.txt')}",
             claim="exists",
             strict=True,
         )
@@ -161,7 +162,7 @@ def test_content_digest_derived_automatically() -> None:
     spec = validate_postcondition_semantics(
         tool="fs.write",
         verb="write",
-        resource="path:C:/data/file.txt",
+        resource=f"path:{native_absolute_path('data/file.txt')}",
         claim="digest_match",
         params={"content": content},
         strict=True,
@@ -415,7 +416,7 @@ def test_uncertain_outcome_preserved_as_unknown_when_verifier_unconfigured(
     res = boundary.execute(
         tool="fs.legacy",
         verb="write",
-        resource="path:C:/data/dummy.txt",
+        resource=f"path:{native_absolute_path('data/dummy.txt')}",
         fn=lambda _e, _d: "did_something",
         verify_postcondition=True,
         postcondition_claim="exists",

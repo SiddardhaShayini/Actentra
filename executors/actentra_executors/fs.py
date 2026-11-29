@@ -579,7 +579,11 @@ class LocalFSExecutor:
                 for name in sorted(os.listdir(dir_fd), key=str.lower):
                     if len(entries) >= max_entries:
                         break
-                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    try:
+                        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        # Atomic concurrent writes may replace an entry after listdir snapshots it.
+                        continue
                     kind = (
                         "symlink"
                         if stat.S_ISLNK(st.st_mode)

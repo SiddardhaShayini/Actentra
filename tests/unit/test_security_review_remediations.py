@@ -35,6 +35,7 @@ from actentra_executors.http import ScopedHTTPExecutor, SSRFSafeRedirectHandler
 from actentra_executors.sqlite import ScopedSQLiteExecutor, _infer_verb
 from actentra_gateway.http_service import ActentraHTTPHandler, ActentraHTTPServer
 from actentra_gateway.services import AppServices, ExecutorRegistry
+from tests.path_helpers import native_absolute_path
 
 
 def _base_policy_yaml() -> str:
@@ -91,7 +92,7 @@ def test_approved_crossing_re_evaluation_blocks_on_freeze(tmp_path: Path) -> Non
         {
             "tool": "fs.write",
             "verb": "write",
-            "resource": "path:C:/data/out.txt",
+            "resource": f"path:{native_absolute_path('data/out.txt')}",
             "params": {"content": "hello"},
             "session_id": "sess-f1",
         }
@@ -130,7 +131,7 @@ def test_approved_crossing_atomic_claim_prevents_duplicate_dispatch(tmp_path: Pa
         {
             "tool": "fs.write",
             "verb": "write",
-            "resource": "path:C:/data/out.txt",
+            "resource": f"path:{native_absolute_path('data/out.txt')}",
             "session_id": "sess-f1b",
         }
     )
@@ -167,7 +168,7 @@ def test_cleanup_expired_approvals_expires_approved_records(
     envelope = build_envelope(
         tool="fs.write",
         verb="write",
-        resource="path:C:/data/temp.txt",
+        resource=f"path:{native_absolute_path('data/temp.txt')}",
         session_id="sess-ttl",
     )
     dec = boundary.engine.evaluate(envelope)

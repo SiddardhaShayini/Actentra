@@ -25,6 +25,7 @@ from actentra_core.policy import PolicyEngine, load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_core.verdict import Verdict
 from actentra_gateway.services import AppServices, ExecutorRegistry
+from tests.path_helpers import native_absolute_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -132,7 +133,9 @@ rules:
 """)
     engine = PolicyEngine(policy)
 
-    env = build_envelope(tool="fs.write", verb="write", resource="path:C:/work/out.txt")
+    env = build_envelope(
+        tool="fs.write", verb="write", resource=f"path:{native_absolute_path('work/out.txt')}"
+    )
     dec = engine.evaluate(env)
     store.record_decision(env, dec)
 
@@ -179,13 +182,19 @@ rules:
 
     # Action 1: succeeds
     res1 = b1.execute(
-        tool="fs.read", verb="read", resource="path:C:/work/f1.txt", fn=lambda e, d: "ok1"
+        tool="fs.read",
+        verb="read",
+        resource=f"path:{native_absolute_path('work/f1.txt')}",
+        fn=lambda e, d: "ok1",
     )
     assert res1 == "ok1"
 
     # Action 2: succeeds
     res2 = b1.execute(
-        tool="fs.read", verb="read", resource="path:C:/work/f2.txt", fn=lambda e, d: "ok2"
+        tool="fs.read",
+        verb="read",
+        resource=f"path:{native_absolute_path('work/f2.txt')}",
+        fn=lambda e, d: "ok2",
     )
     assert res2 == "ok2"
 
@@ -199,7 +208,10 @@ rules:
     # Action 3: should be blocked by persisted cumulative session budget!
     with pytest.raises(ActionBlockedError) as exc_info:
         b2.execute(
-            tool="fs.read", verb="read", resource="path:C:/work/f3.txt", fn=lambda e, d: "ok3"
+            tool="fs.read",
+            verb="read",
+            resource=f"path:{native_absolute_path('work/f3.txt')}",
+            fn=lambda e, d: "ok3",
         )
 
     assert exc_info.value.decision.verdict == Verdict.DENY
@@ -244,7 +256,7 @@ rules:
     env = build_envelope(
         tool="fs.write",
         verb="write",
-        resource="path:C:/work/out.txt",
+        resource=f"path:{native_absolute_path('work/out.txt')}",
         session_id="tainted-session-99",
         provenance=[ProvenanceItem(source="session", trust="untrusted")],
     )
@@ -355,7 +367,7 @@ rules:
         {
             "tool": "fs.write",
             "verb": "write",
-            "resource": "path:C:/work/out.txt",
+            "resource": f"path:{native_absolute_path('work/out.txt')}",
             "session_id": "tainted-session-canary",
             "provenance": [],
         }

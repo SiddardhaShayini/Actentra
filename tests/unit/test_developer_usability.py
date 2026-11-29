@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -119,8 +120,11 @@ def test_path_resource_canonicalizes_and_rejects_traversal(tmp_path: Path) -> No
     with pytest.raises(CanonicalizationError):
         path_resource("../escape.txt", workspace_root=ws)
 
-    with pytest.raises(CanonicalizationError):
-        path_resource("notes.txt:ads", workspace_root=ws)
+    if os.name == "nt":
+        with pytest.raises(CanonicalizationError):
+            path_resource("notes.txt:ads", workspace_root=ws)
+    else:
+        assert path_resource("notes.txt:ads", workspace_root=ws).endswith("/notes.txt:ads")
 
 
 def test_from_yaml_and_run_verified_write_and_inspect(tmp_path: Path) -> None:

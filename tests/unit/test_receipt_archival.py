@@ -8,6 +8,7 @@ from pathlib import Path
 from actentra_core.envelope import build_envelope
 from actentra_core.receipts import ReceiptStore, export_jsonl, verify_log
 from actentra_core.verdict import Decision, Verdict
+from tests.path_helpers import native_absolute_path
 
 
 def _populate_test_store(store: ReceiptStore, count: int) -> None:
@@ -15,7 +16,7 @@ def _populate_test_store(store: ReceiptStore, count: int) -> None:
         env = build_envelope(
             tool="fs.read",
             verb="read",
-            resource=f"path:C:/data/file_{i}.txt",
+            resource=f"path:{native_absolute_path(f'data/file_{i}.txt')}",
             session_id="test-session",
             agent_id="test-agent",
         )

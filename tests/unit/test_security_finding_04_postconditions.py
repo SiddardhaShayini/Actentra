@@ -28,6 +28,7 @@ from actentra_core.observations import build_observation
 from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_executors.verifiers import WorkspaceFileVerifier
+from tests.path_helpers import native_absolute_path
 
 _POLICY_YAML = """\
 version: 1
@@ -422,7 +423,7 @@ def test_atomic_observation_and_outcome_transaction(tmp_path: Path) -> None:
     store = ReceiptStore(db_path)
 
     obs = build_observation(
-        subject_resource="path:C:/data/config.json",
+        subject_resource=f"path:{native_absolute_path('data/config.json')}",
         claim="exists",
         status="verified",
         verifier_id="actentra.verifier.fs.v1",

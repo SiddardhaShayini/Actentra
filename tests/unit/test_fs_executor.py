@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -171,6 +172,9 @@ def test_scoped_fs_blocks_reparse_escape_via_realpath(
         tools.write_file("link_in/new.txt", "pwned")
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows junction behavior is tested on Windows"
+)
 def test_scoped_fs_blocks_windows_junction_escape_if_permitted(tmp_path: Path) -> None:
     import _winapi
 

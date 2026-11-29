@@ -13,6 +13,7 @@ from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore, verify_log
 from actentra_gateway.http_service import create_gateway_server
 from actentra_gateway.services import AppServices, ExecutorRegistry
+from tests.path_helpers import native_absolute_path
 
 
 def _test_policy() -> str:
@@ -48,7 +49,7 @@ def test_persistent_approvals_survive_restart(tmp_path: Path) -> None:
         {
             "tool": "fs.delete",
             "verb": "delete",
-            "resource": "path:C:/work/important.txt",
+            "resource": f"path:{native_absolute_path('work/important.txt')}",
             "params": {"path": "important.txt"},
             "session_id": "sess-persist",
         }
@@ -161,7 +162,7 @@ def test_approval_ttl_expiration(tmp_path: Path) -> None:
         {
             "tool": "fs.delete",
             "verb": "delete",
-            "resource": "path:C:/work/temp.txt",
+            "resource": f"path:{native_absolute_path('work/temp.txt')}",
             "params": {"path": "temp.txt"},
             "session_id": "sess-exp",
         }
@@ -267,7 +268,7 @@ def test_external_runner_outcome_recording(tmp_path: Path) -> None:
         {
             "tool": "fs.read",
             "verb": "read",
-            "resource": "path:C:/external/file.txt",
+            "resource": f"path:{native_absolute_path('external/file.txt')}",
             "session_id": "sess-ext",
         },
         execute=False,
@@ -309,7 +310,7 @@ def test_paged_receipts_query_and_search(tmp_path: Path) -> None:
             {
                 "tool": "fs.read",
                 "verb": "read",
-                "resource": f"path:C:/work/file_{i}.txt",
+                "resource": f"path:{native_absolute_path(f'work/file_{i}.txt')}",
                 "session_id": "sess-paged",
             }
         )
@@ -344,7 +345,7 @@ def test_policy_canary_and_simulation(tmp_path: Path) -> None:
         {
             "tool": "fs.read",
             "verb": "read",
-            "resource": "path:C:/work/doc.txt",
+            "resource": f"path:{native_absolute_path('work/doc.txt')}",
             "session_id": "sess-canary",
         }
     )
@@ -366,7 +367,7 @@ rules: []
     sim = services.simulate_dry_run(
         tool="fs.read",
         verb="read",
-        resource="path:C:/work/doc.txt",
+        resource=f"path:{native_absolute_path('work/doc.txt')}",
     )
     assert sim["verdict"] == "allow"
     assert sim["rule_id"] == "allow-fs-read"
@@ -403,7 +404,11 @@ def test_export_audit_bundle(tmp_path: Path) -> None:
     services = AppServices(boundary)
 
     services.submit_crossing(
-        {"tool": "fs.read", "verb": "read", "resource": "path:C:/work/test.txt"}
+        {
+            "tool": "fs.read",
+            "verb": "read",
+            "resource": f"path:{native_absolute_path('work/test.txt')}",
+        }
     )
 
     bundle_path = tmp_path / "audit_bundle.json"
