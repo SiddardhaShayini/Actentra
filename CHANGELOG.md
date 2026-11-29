@@ -2,11 +2,20 @@
 
 All notable changes to Actentra are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project currently tracks pre-1.0 development (`0.1.0a0` in `pyproject.toml`).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project currently tracks pre-1.0 development (`0.1.0a1` candidate in `pyproject.toml`; `0.1.0a0` published on PyPI).
 
-## [Unreleased]
+## [0.1.0a1] - Staged Alpha Candidate (Not Yet Published)
 
-### Documentation & Release Readiness
+Prepares the next PEP 440 alpha release without overwriting or modifying the published `0.1.0a0` release (`2c0357f`). Bumps `0.1.0a0` -> `0.1.0a1` rather than `0.1.0b1`/`0.1.0` because Linux/macOS full `pytest` and real POSIX `dir_fd` symlink race CI remain gated for Phase 2.
+
+### Release Integrity, Packaging & Provenance
+- Added `MANIFEST.in` and `setup.py` (`ActentraSdist`, `ActentraBuildPy`) so source distributions include `docs/`, `examples/`, `policies/`, `spec/`, `corpus/`, `tests/`, and root Markdown docs, and wheels bundle `actentra/_bundled/` (`examples/`, `docs/`, `policies/`, key root Markdown docs) plus `actentra/_provenance.json`.
+- Added single-source version and artifact provenance helpers in `actentra_core.version` (`PACKAGE_VERSION`, `get_version`, `get_build_provenance`) and `actentra` (`__version__`, `get_provenance`, `bundled_examples_dir`, `bundled_docs_dir`, `bundled_policies_dir`, `list_bundled_examples`, `export_bundled_examples`, `list_bundled_docs`, `resolve_bundled_doc`).
+- Added CLI commands `actentra --version` / `actentra version`, `actentra provenance`, `actentra examples list|run|export`, and `actentra docs list|path|show` so wheel users can run examples and inspect documentation without a repository checkout.
+- Made `examples/real_agent_demo/` runnable standalone outside a repository checkout.
+- Updated `pyproject.toml` metadata (`keywords`, `classifiers`, `[project.urls]`), replaced hardcoded `"0.1.0a0"` in `AppServices.export_audit_bundle()`, fixed `docs/guides/quickstart.md` workspace-relative `dry-run` instructions, and hardened `.github/workflows/publish.yml` to verify tag/version parity and run release packaging checks prior to publishing.
+
+### Documentation & Release Readiness (Post-`0.1.0a0`)
 - Added [ACTENTRA_SECURITY_MODEL.md](ACTENTRA_SECURITY_MODEL.md), [ACTENTRA_RELEASE_READINESS_REPORT.md](ACTENTRA_RELEASE_READINESS_REPORT.md), and the complete documentation hub under [docs/README.md](docs/README.md).
 - Enhanced [README.md](README.md) with verified local CPU (Ollama) and Kaggle 2x T4 GPU multi-model enforcement results, PyPI-safe image URLs, and explicit platform/security scope.
 

@@ -1,0 +1,34 @@
+include LICENSE
+include README.md
+include CHANGELOG.md
+include CONTRIBUTING.md
+include ACTENTRA_SECURITY_MODEL.md
+include ACTENTRA_RELEASE_READINESS_REPORT.md
+include pyproject.toml
+include setup.py
+include MANIFEST.in
+
+recursive-include docs *
+recursive-include examples *
+recursive-include policies *
+recursive-include spec *
+recursive-include corpus *
+recursive-include tests *
+recursive-include gateway/actentra_gateway *.html
+
+global-exclude __pycache__
+global-exclude *.py[cod]
+global-exclude *.db
+global-exclude *.db-wal
+global-exclude *.db-shm
+global-exclude *.sqlite
+global-exclude *.sqlite3
+global-exclude .DS_Store
+prune .actentra
+prune .git
+prune .venv
+prune testpypi-venv
+prune dist
+prune build
+prune scratch_tmp
+prune .ipynb_checkpoints

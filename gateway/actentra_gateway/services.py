@@ -92,6 +92,7 @@ from actentra_core.observations import (
 from actentra_core.policy import lint_policy, load_policy_yaml
 from actentra_core.receipts import GENESIS_HASH, SessionRecord, verify_log
 from actentra_core.verdict import Decision, Verdict
+from actentra_core.version import get_version
 from actentra_executors.fs import LocalFSExecutor
 from actentra_executors.http import ScopedHTTPExecutor
 from actentra_executors.sqlite import ScopedSQLiteExecutor
@@ -2521,7 +2522,7 @@ class AppServices:
         )
 
         bundle = {
-            "actentra_version": "0.1.0a0",
+            "actentra_version": get_version(),
             "export_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "security_profile": self.security_profile.value,
             "audit_guarantees": guarantees,

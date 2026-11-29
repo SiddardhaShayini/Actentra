@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -10,7 +12,17 @@ from typing import Annotated, Literal
 
 import typer
 
-from actentra import ActionBlockedError, Boundary
+from actentra import (
+    ActionBlockedError,
+    Boundary,
+    bundled_root,
+    export_bundled_examples,
+    get_provenance,
+    list_bundled_docs,
+    list_bundled_examples,
+    resolve_bundled_doc,
+    resolve_bundled_example,
+)
 from actentra_core.canary import run_policy_canary
 from actentra_core.canonicalize import canonicalize_windows_path
 from actentra_core.causal import (
@@ -53,6 +65,7 @@ from actentra_core.policy import (
 from actentra_core.receipts import ReceiptStore, export_jsonl, verify_log
 from actentra_core.reporting import build_audit_summary, render_html_report
 from actentra_core.verdict import Verdict
+from actentra_core.version import get_version
 from actentra_core.warrants import (
     Warrant,
     WarrantError,
@@ -94,6 +107,33 @@ lease_app = typer.Typer(help="Manage multi-agent resource coordination leases.")
 app.add_typer(lease_app, name="lease")
 lifecycle_app = typer.Typer(help="Inspect action execution lifecycles and state transitions.")
 app.add_typer(lifecycle_app, name="lifecycle")
+examples_app = typer.Typer(help="List, run, and export bundled runnable examples.")
+app.add_typer(examples_app, name="examples")
+docs_app = typer.Typer(help="Locate and display bundled Actentra documentation.")
+app.add_typer(docs_app, name="docs")
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"actentra {get_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main_callback(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show Actentra version and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Actentra deterministic execution boundary CLI."""
+    del version
 
 _DEFAULT_STARTER_POLICY = """\
 version: 1
@@ -1850,6 +1890,152 @@ def metrics_cmd() -> None:
 
     metrics = get_global_metrics().snapshot()
     typer.echo(json.dumps(metrics, indent=2))
+
+
+@app.command("version")
+def version_cmd() -> None:
+    """Display Actentra version and source commit summary."""
+    prov = get_provenance()
+    commit = prov.get("source_commit_short") or "unknown"
+    dirty = prov.get("git_dirty")
+    source = prov.get("provenance_source", "unknown")
+    typer.echo(
+        f"actentra {get_version()} (commit={commit}, dirty={dirty}, source={source})"
+    )
+
+
+@app.command("provenance")
+def provenance_cmd(
+    as_json: Annotated[bool, typer.Option("--json", help="Output provenance as JSON.")] = False,
+) -> None:
+    """Display build provenance (version, source commit, build host, and metadata)."""
+    prov = get_provenance()
+    if as_json:
+        typer.echo(json.dumps(prov, indent=2))
+        return
+    typer.echo("=== Actentra Artifact Provenance ===")
+    typer.echo(f"Package          : {prov.get('package')} {prov.get('version')}")
+    typer.echo(f"Installed Meta   : {prov.get('installed_metadata_version')}")
+    typer.echo(f"Provenance Source: {prov.get('provenance_source')}")
+    typer.echo(f"Source Commit    : {prov.get('source_commit') or 'unavailable'}")
+    typer.echo(f"Source Branch    : {prov.get('source_branch') or 'unavailable'}")
+    typer.echo(f"Source Tag       : {prov.get('source_tag') or 'none'}")
+    typer.echo(f"Working Tree Dirty: {prov.get('git_dirty')}")
+    typer.echo(f"Built At (UTC)   : {prov.get('built_at_utc') or 'checkout'}")
+    typer.echo(f"Build Backend    : {prov.get('build_backend')}")
+    typer.echo(f"Build Python     : {prov.get('build_python')}")
+
+
+@examples_app.command("list")
+def examples_list_cmd(
+    as_json: Annotated[bool, typer.Option("--json", help="Output examples as JSON.")] = False,
+) -> None:
+    """List bundled runnable Actentra examples."""
+    items = list_bundled_examples()
+    if as_json:
+        typer.echo(json.dumps([item.to_dict() for item in items], indent=2))
+        return
+    for item in items:
+        typer.echo(f"{item.name:<24} {item.description}")
+        typer.echo(f"  path: {item.path}")
+
+
+@examples_app.command(
+    "run",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def examples_run_cmd(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Argument(help="Example name (see `actentra examples list`).")],
+) -> None:
+    """Execute a bundled Actentra example in the current Python environment."""
+    try:
+        example = resolve_bundled_example(name)
+    except KeyError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+
+    extra_args = list(ctx.args)
+    if example.name == "real_agent_demo" and not extra_args:
+        extra_args = ["--backend", "scripted"]
+
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, str(example.path), *extra_args],
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise typer.Exit(code=proc.returncode)
+
+
+@examples_app.command("export")
+def examples_export_cmd(
+    destination: Annotated[
+        Path,
+        typer.Argument(help="Target directory where runnable examples should be copied."),
+    ] = Path("./actentra-examples"),
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Overwrite existing files in destination directory."),
+    ] = False,
+) -> None:
+    """Copy bundled runnable examples to a local directory for editing or running."""
+    try:
+        dest = export_bundled_examples(destination, overwrite=force)
+    except FileExistsError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Exported bundled examples to: {dest}")
+    typer.echo(f"Try: python {dest / 'minimal_file_write.py'}")
+
+
+@docs_app.command("list")
+def docs_list_cmd(
+    as_json: Annotated[bool, typer.Option("--json", help="Output doc paths as JSON.")] = False,
+) -> None:
+    """List bundled Actentra documentation files."""
+    root = bundled_root()
+    docs = list_bundled_docs()
+    if as_json:
+        typer.echo(json.dumps([str(p) for p in docs], indent=2))
+        return
+    for doc_path in docs:
+        try:
+            rel = doc_path.relative_to(root).as_posix()
+        except ValueError:
+            rel = doc_path.name
+        typer.echo(f"{rel} -> {doc_path}")
+
+
+@docs_app.command("path")
+def docs_path_cmd(
+    name: Annotated[
+        str,
+        typer.Argument(help="Doc alias (e.g. quickstart, readme, api-reference) or relative path."),
+    ] = "quickstart",
+) -> None:
+    """Print the filesystem path to a bundled documentation file."""
+    try:
+        path = resolve_bundled_doc(name)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(str(path))
+
+
+@docs_app.command("show")
+def docs_show_cmd(
+    name: Annotated[
+        str,
+        typer.Argument(help="Doc alias (e.g. quickstart, readme, api-reference) or relative path."),
+    ] = "quickstart",
+) -> None:
+    """Print a bundled Markdown documentation file to stdout."""
+    try:
+        path = resolve_bundled_doc(name)
+    except (FileNotFoundError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

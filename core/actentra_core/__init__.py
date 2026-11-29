@@ -158,6 +158,13 @@ from actentra_core.reporting import (
 )
 from actentra_core.risk import assess_risk
 from actentra_core.verdict import Decision, Verdict
+from actentra_core.version import (
+    PACKAGE_NAME,
+    PACKAGE_VERSION,
+    get_build_provenance,
+    get_installed_metadata_version,
+    get_version,
+)
 from actentra_core.warrants import (
     Warrant,
     WarrantError,
@@ -224,6 +231,8 @@ __all__ = [
     "LeaseNotFoundError",
     "ObservationError",
     "ObservationRecord",
+    "PACKAGE_NAME",
+    "PACKAGE_VERSION",
     "PolicyEngine",
     "PolicyPack",
     "PolicyRule",
@@ -284,7 +293,10 @@ __all__ = [
     "generate_lease_id",
     "generate_link_id",
     "generate_observation_id",
+    "get_build_provenance",
     "get_global_metrics",
+    "get_installed_metadata_version",
+    "get_version",
     "hash_canonical",
     "is_action_permitted_by_warrant",
     "is_custody_separated",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -271,7 +272,9 @@ class ScopedSQLiteExecutor:
     ) -> None:
         raw = str(Path(db_path).resolve())
         self._db_canon = canonicalize_windows_path(raw, resolve_fs=True)
-        self._db_path = Path(self._db_canon.replace("/", "\\"))
+        self._db_path = Path(
+            self._db_canon.replace("/", "\\") if os.name == "nt" else self._db_canon
+        )
         self._read_only = read_only
         self._default_max_rows = default_max_rows
 

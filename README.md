@@ -6,7 +6,7 @@
 
 > *Intelligence proposes. Actentra decides.*
 
-**Actentra** (`pip install actentra`, pre-1.0 alpha `0.1.0a0`) is a lightweight, local-first deterministic execution boundary for AI agents. It sits between any model or agent framework and real-world tools—canonicalizing each tool call, evaluating deterministic YAML policies and risk tags, binding human approvals to an exact action hash, verifying postconditions, and writing tamper-evident hash-chained receipts.
+**Actentra** (`pip install actentra`, pre-1.0 alpha; initial PyPI release `0.1.0a0`, current candidate `0.1.0a1`) is a lightweight, local-first deterministic execution boundary for AI agents. It sits between any model or agent framework and real-world tools—canonicalizing each tool call, evaluating deterministic YAML policies and risk tags, binding human approvals to an exact action hash, verifying postconditions, and writing tamper-evident hash-chained receipts.
 
 > **Documentation:** **[Documentation Index](docs/README.md)** · **[Quickstart](docs/guides/quickstart.md)** · **[AI-Agent Integration](docs/guides/ai-agent-integration.md)** · **[API Reference](docs/reference/api-reference.md)** · **[Formal Security Model](ACTENTRA_SECURITY_MODEL.md)** · **[Release Readiness Report](ACTENTRA_RELEASE_READINESS_REPORT.md)**
 
@@ -135,6 +135,22 @@ print("Hash chain OK:", boundary.verify_receipts().ok)
 ```
 
 ### Verification & CLI Commands
+
+From a wheel / `pip install actentra` environment (no repository checkout required):
+
+```powershell
+actentra --version
+actentra provenance
+actentra examples list
+actentra examples run minimal_file_write
+actentra examples run minimal_blocked_action
+actentra docs list
+actentra docs show quickstart
+actentra init --workspace .
+actentra policy check actentra.policy.yaml
+```
+
+From a source clone (`uv sync --extra dev`):
 
 ```powershell
 uv run ruff check core executors gateway sdk cli tests

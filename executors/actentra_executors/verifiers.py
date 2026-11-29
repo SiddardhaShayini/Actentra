@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import stat
+import sys
 import time
 from pathlib import Path
 from typing import Literal
@@ -19,6 +21,7 @@ from actentra_core.observations import (
     build_observation,
     utc_iso,
 )
+from actentra_executors.fs import _get_fd_real_path
 
 _VERIFIER_ID = "actentra.verifier.fs.v1"
 _VERIFIER_VERSION = "1.0.0"
@@ -73,17 +76,46 @@ class WorkspaceFileVerifier:
         return target, f"path:{canon}"
 
     def _compute_file_digest(self, path: Path) -> tuple[str, int]:
-        h = hashlib.sha256()
-        total_read = 0
-        with path.open("rb") as fh:
-            while chunk := fh.read(65536):
+        if path.is_symlink():
+            raise ObservationError(f"Symlink target is not permitted: {path.name!r}")
+        if sys.platform == "win32":
+            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        else:
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            fd = os.open(str(path), flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ObservationError("Target path is not a regular file")
+            fd_real = _get_fd_real_path(fd)
+            if fd_real is not None:
+                try:
+                    canonicalize_windows_path(
+                        fd_real,
+                        base_dir=self._workspace_root,
+                        resolve_fs=True,
+                    )
+                except CanonicalizationError as exc:
+                    raise ObservationError(
+                        f"Opened file escapes workspace boundary: {exc}"
+                    ) from exc
+
+            h = hashlib.sha256()
+            total_read = 0
+            while chunk := os.read(fd, 65536):
                 total_read += len(chunk)
                 if total_read > _MAX_DIGEST_READ_BYTES:
                     raise ObservationError(
                         f"File size exceeds max digest scan cap ({_MAX_DIGEST_READ_BYTES} bytes)"
                     )
                 h.update(chunk)
-        return f"sha256:{h.hexdigest()}", total_read
+            return f"sha256:{h.hexdigest()}", total_read
+        finally:
+            os.close(fd)
 
     def verify(
         self,

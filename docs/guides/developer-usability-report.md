@@ -11,11 +11,11 @@
 ### Direct Answers to Core Adoption Questions
 
 1. **Can it be installed using `pip install actentra`?**
-   - **Yes.** `actentra==0.1.0a0` is published on PyPI (`pip install actentra` or `uv add actentra`).
+   - **Yes.** `actentra==0.1.0a0` is published on PyPI (`pip install actentra` or `uv add actentra`), and `0.1.0a1` is staged as the next alpha candidate bundling examples, docs, and artifact provenance.
    - Alternative installation paths for source/unreleased changes:
      - Editable or standard install from a clone (`pip install -e .` or `uv sync`)
      - Direct Git install (`pip install "git+https://github.com/SiddardhaShayini/Actentra.git"`)
-     - Installing a built wheel (`pip install dist/actentra-0.1.0a0-py3-none-any.whl`)
+     - Installing a built wheel (`pip install dist/actentra-0.1.0a1-py3-none-any.whl`)
 2. **Can it be imported using a simple Python import?**
    - **Previously partial; now unified.** Previously, `from actentra import Boundary` was insufficient: developers also had to import `load_policy_file` / `load_policy_yaml` from `actentra_core.policy`, `ReceiptStore` from `actentra_core.receipts`, `LocalFSExecutor` / `WorkspaceFileVerifier` from `actentra_executors.*`, and `Verdict` / `ProvenanceItem` from `actentra_core.*`.
 3. **What is the minimum configuration required?**

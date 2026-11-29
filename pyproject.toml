@@ -4,17 +4,41 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "actentra"
-version = "0.1.0a0"
+version = "0.1.0a1"
 description = "Lightweight, local-first deterministic execution boundary for AI agents."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
+keywords = [
+    "ai-agents",
+    "security",
+    "policy-engine",
+    "execution-boundary",
+    "mcp",
+    "audit-log",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "PyYAML>=6.0,<7.0",
     "cryptography>=43.0",
     "typer>=0.12,<1.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/SiddardhaShayini/Actentra"
+Repository = "https://github.com/SiddardhaShayini/Actentra"
+Documentation = "https://github.com/SiddardhaShayini/Actentra/blob/main/docs/README.md"
+Changelog = "https://github.com/SiddardhaShayini/Actentra/blob/main/CHANGELOG.md"
+Issues = "https://github.com/SiddardhaShayini/Actentra/issues"
 
 [project.optional-dependencies]
 dev = [

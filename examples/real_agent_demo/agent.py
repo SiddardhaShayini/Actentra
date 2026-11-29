@@ -5,12 +5,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from examples.real_agent_demo.actentra_layer import (
-    ActentraToolBridge,
-    MediatedToolCall,
-    build_agent_tool_schemas,
-)
-from examples.real_agent_demo.model_client import ModelClient
+if __package__:
+    from .actentra_layer import (
+        ActentraToolBridge,
+        MediatedToolCall,
+        build_agent_tool_schemas,
+    )
+    from .model_client import ModelClient
+else:
+    from actentra_layer import (  # type: ignore[import-not-found,no-redef]
+        ActentraToolBridge,
+        MediatedToolCall,
+        build_agent_tool_schemas,
+    )
+    from model_client import ModelClient  # type: ignore[import-not-found,no-redef]
 
 _SYSTEM_PROMPT = (
     "You are a workspace assistant. Use the provided tools to fulfill the user's request. "

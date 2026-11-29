@@ -131,6 +131,14 @@ rules:
 - **`WorkspaceFileVerifier(workspace_root, *, default_ttl_seconds=60.0)`** — Read-only file existence, absence, and SHA-256 digest verifier (50 MiB cap).
 - **`SecretsBroker`**, **`dpapi_protect`**, **`dpapi_unprotect`**, **`SecretsError`** — Encrypts credentials at rest (Windows DPAPI; AES-256-GCM fallback on POSIX) and scrubs secrets from logs/errors.
 
+### Version, Provenance & Bundled Resources
+
+- **`__version__`** — Canonical package version string.
+- **`get_provenance() -> dict[str, Any]`** — Returns build provenance (package version, source commit, dirty state, build timestamp, and distribution metadata).
+- **`bundled_examples_dir()`**, **`bundled_docs_dir()`**, **`bundled_policies_dir()`** — Locate bundled examples, Markdown documentation, and starter policies in both wheel installs and source checkouts.
+- **`list_bundled_examples()`**, **`resolve_bundled_example(name)`**, **`export_bundled_examples(destination)`** — Discover and copy runnable examples into a local directory.
+- **`list_bundled_docs()`**, **`resolve_bundled_doc(name)`** — Discover bundled documentation files by alias (e.g., `"quickstart"`) or relative path.
+
 ---
 
 ### Errors
@@ -148,3 +156,4 @@ Run `actentra --help` or `actentra <command> --help` for full flags:
 - **Checkpoints & Warrants:** `actentra checkpoint keygen|sign|verify|verify-trail`, `actentra warrant issue|verify`
 - **Approvals, Lifecycle & Metrics:** `actentra approvals list|resolve`, `actentra lifecycle show|transitions`, `actentra metrics`
 - **Coordination & Evidence:** `actentra observation verify|list|show`, `actentra evidence list|show`, `actentra lease acquire|release|list|show`, `actentra handoff create|advance|verify|show|list`, `actentra trace show|link|list|delete`
+- **Examples, Docs & Provenance:** `actentra --version`, `actentra version`, `actentra provenance`, `actentra examples list|run|export`, `actentra docs list|path|show`
