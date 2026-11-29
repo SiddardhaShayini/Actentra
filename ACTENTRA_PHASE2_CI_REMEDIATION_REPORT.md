@@ -69,4 +69,18 @@ The 14 skips on Windows are identical to Phase 2 baseline: 7 loopback socket ski
 
 ## 5. GitHub Actions Validation Results
 
-Pending push and workflow completion.
+**Run URL:** `https://github.com/SiddardhaShayini/Actentra/actions/runs/46253836177` (commit `abd07bb`)
+
+| Platform (`Python 3.12`) | `Install dependencies` | `Lint with ruff` | `Type-check with mypy` | `Run full test suite` | `Build wheel and sdist` | `Clean-venv CLI/SDK smoke` | Overall |
+|---|---|---|---|---|---|---|---|
+| `windows-latest` | **Passed** | **Passed** | **Passed** | **Passed** | **Passed** | **Passed** | **success** |
+| `ubuntu-latest` | **Passed** | **Passed** | **Passed** | **Failed** | Skipped | Skipped | **failure** |
+| `macos-latest` | **Passed** | **Passed** | **Passed** | **Failed** | Skipped | Skipped | **failure** |
+
+### Verified Resolution of Mypy Issue
+- `Type-check with mypy` now **passes on all three operating systems** (`ubuntu-latest`, `macos-latest`, and `windows-latest`), confirming `_DataBlob` and `_BY_HANDLE_FILE_INFORMATION` are resolved cross-platform without Win32 runtime initialization on POSIX.
+
+### Remaining Platform-Specific Test Suite Issue (`ubuntu-latest` & `macos-latest`)
+- Both `ubuntu-latest` and `macos-latest` failed in `Run full test suite` because `canonicalize_windows_path()` (`core/actentra_core/canonicalize.py:186`) intentionally rejects Windows drive-letter paths (`C:/...`, `C:\...`) when `os.name != "nt"`, while ~28 pre-existing test files (`tests/unit/test_canonicalize.py`, `tests/golden/test_golden_sdk_cli.py`, `tests/unit/test_policy.py`, `tests/unit/test_receipts.py`, `tests/unit/test_warrants.py`, `tests/unit/test_coordination.py`, etc.), `corpus/benign/sample_actions.jsonl`, `policies/examples/starter.yaml`, and `actentra demo` (`cli/actentra_cli/main.py`) still use hardcoded `path:C:/work/...` / `path:C:\work\...` fixtures.
+- Resolving those ~28 legacy test files and `actentra demo` for POSIX portability (either via `tmp_path` fixtures / `os.name == "nt"` guards on Windows-specific canonicalization tests without weakening `_canonicalize_posix_path`) is the remaining blocker for green `ubuntu-latest` and `macos-latest` `pytest` runs.
+
