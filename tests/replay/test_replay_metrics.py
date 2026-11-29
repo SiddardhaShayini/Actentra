@@ -71,15 +71,12 @@ def test_phase1_exit_criteria_incident_block_rate_and_benign_fp_rate() -> None:
         if line.strip()
     ]
     false_positives = 0
+    workspace = Path(native_absolute_path("work"))
     for item in benign:
         env = build_envelope(
             tool=item["tool"],
             verb=item["verb"],
-            resource=native_workspace_resource(
-                item["resource"], Path(native_absolute_path("work"))
-            )
-            if item["resource"].lower().startswith("path:c:/work")
-            else item["resource"],
+            resource=native_workspace_resource(item["resource"], workspace),
         )
         verdict = engine.evaluate(env).verdict
         expected = Verdict(item["expected_verdict"])
