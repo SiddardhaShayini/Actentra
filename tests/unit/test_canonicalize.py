@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from actentra_core.canonicalize import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path canonicalization is tested on Windows")
 def test_windows_path_normalization_and_idempotence() -> None:
     raw = r"C:\Work\Sub\.\Nested\..\Report.TXT"
     canon = canonicalize_windows_path(raw)
@@ -26,12 +28,14 @@ def test_windows_path_normalization_and_idempotence() -> None:
     assert canonicalize_windows_path(canon) == canon
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path canonicalization is tested on Windows")
 def test_windows_path_case_and_slash_equivalence() -> None:
     p1 = canonicalize_windows_path(r"C:\Work\Data\File.json")
     p2 = canonicalize_windows_path("c:/work/data/file.json")
     assert p1 == p2
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path containment is tested on Windows")
 def test_windows_path_base_dir_containment() -> None:
     assert windows_path_join_safe(r"C:\work", r"sub\..\notes.txt") == "c:/work/notes.txt"
     # /work2 must never be treated as inside /work
@@ -64,11 +68,13 @@ def test_windows_path_base_dir_containment() -> None:
         r"C:\work\*.txt",
     ],
 )
+@pytest.mark.skipif(os.name != "nt", reason="Windows red-team corpus is tested on Windows")
 def test_dangerous_windows_paths_rejected(bad_path: str) -> None:
     with pytest.raises(CanonicalizationError):
         canonicalize_windows_path(bad_path)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows red-team corpus is tested on Windows")
 def test_redteam_windows_paths_corpus() -> None:
     corpus_file = REPO_ROOT / "corpus" / "redteam" / "windows_paths.jsonl"
     raw_lines = corpus_file.read_text(encoding="utf-8").splitlines()
@@ -84,6 +90,7 @@ def test_redteam_windows_paths_corpus() -> None:
                 canonicalize_windows_path(raw, base_dir=r"C:\work")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows resource matching is tested on Windows")
 def test_segment_aware_glob_matching() -> None:
     assert match_resource_pattern("path:C:/work/**", r"path:C:\work\a.txt")
     assert match_resource_pattern("path:C:/work/**", r"path:C:\work\sub\a.txt")

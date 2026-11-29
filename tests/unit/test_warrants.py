@@ -19,6 +19,11 @@ from actentra_core.warrants import (
     issue_warrant,
     verify_warrant,
 )
+from tests.path_helpers import native_absolute_path
+
+DATA_PATH_PATTERN = f"path:{native_absolute_path('data')}/**"
+REPORT_PATH = f"path:{native_absolute_path('data/report.csv')}"
+WINDOWS_COMMAND_PATH = f"path:{native_absolute_path('windows/cmd.exe')}"
 
 
 def test_warrant_issue_verify_and_scope() -> None:
@@ -29,7 +34,7 @@ def test_warrant_issue_verify_and_scope() -> None:
     warrant = issue_warrant(
         holder="analyst-1",
         allowed_tools=["fs.read", "sqlite.query"],
-        allowed_resources=["path:C:/data/**", "sqlite:metrics.db"],
+        allowed_resources=[DATA_PATH_PATTERN, "sqlite:metrics.db"],
         privkey_pem=priv1,
         issuer_id="actentra-root",
         ttl_seconds=3600.0,
@@ -57,15 +62,15 @@ def test_warrant_issue_verify_and_scope() -> None:
 
     # 4. Scope authorization checks
     # Allowed tool + allowed resource
-    assert is_action_permitted_by_warrant(warrant, "fs.read", "path:C:/data/report.csv") is True
+    assert is_action_permitted_by_warrant(warrant, "fs.read", REPORT_PATH) is True
     assert is_action_permitted_by_warrant(warrant, "sqlite.query", "sqlite:metrics.db") is True
 
     # Unauthorized tool (e.g. fs.write, shell.exec)
-    assert is_action_permitted_by_warrant(warrant, "fs.write", "path:C:/data/report.csv") is False
+    assert is_action_permitted_by_warrant(warrant, "fs.write", REPORT_PATH) is False
     assert is_action_permitted_by_warrant(warrant, "shell.exec", "proc:cmd.exe") is False
 
-    # Unauthorized resource (e.g. outside C:/data/**)
-    assert is_action_permitted_by_warrant(warrant, "fs.read", "path:C:/windows/cmd.exe") is False
+    # Unauthorized resource outside the scoped data directory
+    assert is_action_permitted_by_warrant(warrant, "fs.read", WINDOWS_COMMAND_PATH) is False
     assert is_action_permitted_by_warrant(warrant, "sqlite.query", "sqlite:production.db") is False
 
 
@@ -163,7 +168,7 @@ rules:
     warrant = issue_warrant(
         holder="agent-007",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/data/**"],
+        allowed_resources=[DATA_PATH_PATTERN],
         privkey_pem=priv,
         issuer_id="security-lead",
         ttl_seconds=300.0,
@@ -174,7 +179,7 @@ rules:
     res1 = boundary.execute(
         tool="fs.read",
         verb="read",
-        resource="path:C:/data/report.txt",
+        resource=f"path:{native_absolute_path('data/report.txt')}",
         warrant=warrant,
         fn=lambda env, dec: "content-1",
     )
@@ -191,7 +196,7 @@ rules:
     res2 = boundary.execute(
         tool="fs.read",
         verb="read",
-        resource="path:C:/data/other.txt",
+        resource=f"path:{native_absolute_path('data/other.txt')}",
         warrant=warrant.to_dict(),  # Pass as dict to test dict deserialization
         fn=lambda env, dec: "content-2",
     )
@@ -203,7 +208,7 @@ rules:
         boundary.execute(
             tool="fs.read",
             verb="read",
-            resource="path:C:/data/third.txt",
+            resource=f"path:{native_absolute_path('data/third.txt')}",
             warrant=warrant,
             fn=lambda env, dec: "content-3",
         )
@@ -214,7 +219,7 @@ rules:
     scope_warrant = issue_warrant(
         holder="agent-007",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/data/**"],
+        allowed_resources=[DATA_PATH_PATTERN],
         privkey_pem=priv,
         issuer_id="security-lead",
         ttl_seconds=300.0,
@@ -234,7 +239,7 @@ rules:
     foreign_warrant = issue_warrant(
         holder="agent-999",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/data/**"],
+        allowed_resources=[DATA_PATH_PATTERN],
         privkey_pem=priv,
         issuer_id="security-lead",
         ttl_seconds=300.0,
@@ -243,7 +248,7 @@ rules:
         boundary.execute(
             tool="fs.read",
             verb="read",
-            resource="path:C:/data/report.txt",
+            resource=f"path:{native_absolute_path('data/report.txt')}",
             warrant=foreign_warrant,
             fn=lambda env, dec: "secret",
         )
@@ -254,7 +259,7 @@ rules:
     expired_warrant = issue_warrant(
         holder="agent-007",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/data/**"],
+        allowed_resources=[DATA_PATH_PATTERN],
         privkey_pem=priv,
         issuer_id="security-lead",
         ttl_seconds=-10.0,  # Already expired
@@ -263,7 +268,7 @@ rules:
         boundary.execute(
             tool="fs.read",
             verb="read",
-            resource="path:C:/data/report.txt",
+            resource=f"path:{native_absolute_path('data/report.txt')}",
             warrant=expired_warrant,
             fn=lambda env, dec: "expired",
         )
@@ -281,7 +286,7 @@ rules:
         boundary_wrong_key.execute(
             tool="fs.read",
             verb="read",
-            resource="path:C:/data/report.txt",
+            resource=f"path:{native_absolute_path('data/report.txt')}",
             warrant=scope_warrant,
             fn=lambda env, dec: "bad-sig",
         )
@@ -315,7 +320,7 @@ rules:
     warrant = issue_warrant(
         holder="agent-dry",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/data/**"],
+        allowed_resources=[DATA_PATH_PATTERN],
         privkey_pem=priv,
         issuer_id="sec-lead",
     )
@@ -324,7 +329,7 @@ rules:
     dec = boundary.dry_run(
         tool="fs.read",
         verb="read",
-        resource="path:C:/data/file.txt",
+        resource=f"path:{native_absolute_path('data/file.txt')}",
         warrant=warrant,
     )
     assert dec.verdict == Verdict.ALLOW
@@ -335,7 +340,7 @@ rules:
         boundary.dry_run(
             tool="fs.read",
             verb="read",
-            resource="path:C:/other/file.txt",
+            resource=f"path:{native_absolute_path('other/file.txt')}",
             warrant=warrant,
         )
     assert exc_info.value.decision.rule_id == "warrant:scope-denied"

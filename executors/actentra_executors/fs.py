@@ -15,7 +15,7 @@ import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from actentra.boundary import Boundary
 from actentra_core.canonicalize import CanonicalizationError, canonicalize_windows_path
@@ -43,7 +43,7 @@ _WIN_ERROR_PATH_NOT_FOUND = 3
 _WIN_ERROR_ALREADY_EXISTS = 183
 
 
-if sys.platform == "win32":
+if TYPE_CHECKING or sys.platform == "win32":
     from ctypes import wintypes
 
     class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
@@ -60,6 +60,8 @@ if sys.platform == "win32":
             ("nFileIndexLow", wintypes.DWORD),
         ]
 
+
+if sys.platform == "win32":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
     _kernel32.CreateFileW.argtypes = [
@@ -129,6 +131,15 @@ def _get_fd_real_path(fd: int) -> str | None:
 
             handle = msvcrt.get_osfhandle(fd)
             return _get_handle_real_path(handle)
+        if sys.platform == "darwin":
+            import fcntl
+
+            f_getpath = getattr(fcntl, "F_GETPATH", 50)
+            raw = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024)
+            path_bytes = raw.split(b"\x00", 1)[0]
+            if path_bytes:
+                return os.fsdecode(path_bytes)
+            return None
         proc_fd = f"/proc/self/fd/{fd}"
         if os.path.exists(proc_fd):
             return os.path.realpath(proc_fd)
@@ -498,9 +509,14 @@ class LocalFSExecutor:
                 except FileNotFoundError as exc:
                     if not create_parents:
                         raise ExecutorError("Parent directory does not exist") from exc
-                    with contextlib.suppress(FileExistsError):
-                        os.mkdir(seg, 0o755, dir_fd=cur_fd)
-                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                    try:
+                        with contextlib.suppress(FileExistsError):
+                            os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                        next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                    except OSError as mk_exc:
+                        raise ExecutorError(
+                            f"Filesystem path escapes workspace boundary: {mk_exc}"
+                        ) from mk_exc
                 except OSError as exc:
                     raise ExecutorError(
                         f"Filesystem path escapes workspace boundary: {exc}"
@@ -514,6 +530,17 @@ class LocalFSExecutor:
         finally:
             with contextlib.suppress(OSError):
                 os.close(cur_fd)
+
+    def _posix_verify_dir_fd(self, dir_fd: int, expected_id: tuple[int, int]) -> None:
+        """Re-verify an open POSIX directory descriptor's identity and containment."""
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ExecutorError("Directory descriptor no longer refers to a directory")
+        if (st.st_dev, st.st_ino) != expected_id:
+            raise ExecutorError("Directory identity changed concurrently")
+        cur_real = _get_fd_real_path(dir_fd)
+        if cur_real is not None:
+            self._verify_containment(cur_real)
 
     def execute(self, envelope: ActionEnvelope, decision: Decision) -> Any:
         """Dispatch an authorized filesystem ActionEnvelope."""
@@ -552,7 +579,11 @@ class LocalFSExecutor:
                 for name in sorted(os.listdir(dir_fd), key=str.lower):
                     if len(entries) >= max_entries:
                         break
-                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    try:
+                        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        # Atomic concurrent writes may replace an entry after listdir snapshots it.
+                        continue
                     kind = (
                         "symlink"
                         if stat.S_ISLNK(st.st_mode)
@@ -580,7 +611,11 @@ class LocalFSExecutor:
                         os.close(fd)
             else:
                 with self._posix_open_ancestors(target.parent, create_parents=False) as p_fd:
-                    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    flags = (
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                    )
                     try:
                         fd = os.open(target.name, flags, dir_fd=p_fd)
                     except FileNotFoundError as exc:
@@ -665,6 +700,8 @@ class LocalFSExecutor:
                 with self._posix_open_ancestors(
                     target.parent, create_parents=create_parents
                 ) as p_fd:
+                    p_stat = os.fstat(p_fd)
+                    p_id = (p_stat.st_dev, p_stat.st_ino)
                     try:
                         st = os.stat(target.name, dir_fd=p_fd, follow_symlinks=False)
                         if stat.S_ISLNK(st.st_mode):
@@ -689,6 +726,7 @@ class LocalFSExecutor:
                         os.fsync(temp_fd)
                         os.close(temp_fd)
                         temp_fd = -1
+                        self._posix_verify_dir_fd(p_fd, p_id)
                         try:
                             os.replace(
                                 tmp_name,
@@ -722,6 +760,8 @@ class LocalFSExecutor:
                 return {"deleted": True, "path": str(target)}
             else:
                 with self._posix_open_ancestors(target.parent, create_parents=False) as p_fd:
+                    p_stat = os.fstat(p_fd)
+                    p_id = (p_stat.st_dev, p_stat.st_ino)
                     try:
                         st = os.stat(target.name, dir_fd=p_fd, follow_symlinks=False)
                     except FileNotFoundError as exc:
@@ -733,6 +773,7 @@ class LocalFSExecutor:
                             "Filesystem path escapes workspace boundary: "
                             "symlink deletion is not permitted"
                         )
+                    self._posix_verify_dir_fd(p_fd, p_id)
                     os.unlink(target.name, dir_fd=p_fd)
                 return {"deleted": True, "path": str(target)}
 

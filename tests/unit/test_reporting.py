@@ -11,6 +11,7 @@ from actentra_core.envelope import build_envelope
 from actentra_core.policy import PolicyEngine, load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_core.reporting import build_audit_summary, render_html_report
+from tests.path_helpers import native_absolute_path
 
 
 def test_build_audit_summary_and_render_html(tmp_path: Path) -> None:
@@ -33,7 +34,10 @@ rules:
 
     # 1. Successful read
     env1 = build_envelope(
-        tool="fs.read", verb="read", resource="path:C:/work/a.txt", session_id="s1"
+        tool="fs.read",
+        verb="read",
+        resource=f"path:{native_absolute_path('work/a.txt')}",
+        session_id="s1",
     )
     dec1 = engine.evaluate(env1)
     store.record_decision(env1, dec1)
@@ -47,7 +51,10 @@ rules:
 
     # 2. Blocked write (ASK)
     env2 = build_envelope(
-        tool="fs.write", verb="write", resource="path:C:/work/b.txt", session_id="s1"
+        tool="fs.write",
+        verb="write",
+        resource=f"path:{native_absolute_path('work/b.txt')}",
+        session_id="s1",
     )
     dec2 = engine.evaluate(env2)
     store.record_decision(env2, dec2)

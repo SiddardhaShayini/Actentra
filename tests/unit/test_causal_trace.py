@@ -28,6 +28,7 @@ from actentra_core.receipts import ReceiptStore
 from actentra_core.verdict import Decision, Verdict
 from actentra_gateway.http_service import ActentraHTTPHandler
 from actentra_gateway.services import AppServices
+from tests.path_helpers import native_absolute_path
 
 runner = CliRunner()
 
@@ -247,7 +248,7 @@ def test_build_causal_trace_intrinsic_lifecycle(tmp_path: Path) -> None:
     env = build_envelope(
         tool="fs",
         verb="read",
-        resource="path:C:/workspace/notes.txt",
+        resource=f"path:{native_absolute_path('workspace/notes.txt')}",
         params={},
         session_id="sess_001",
         agent_id="agent_writer",
@@ -271,7 +272,7 @@ def test_build_causal_trace_intrinsic_lifecycle(tmp_path: Path) -> None:
 
     # 2. Record state observation linked to crossing
     obs = build_observation(
-        subject_resource="path:C:/workspace/notes.txt",
+        subject_resource=f"path:{native_absolute_path('workspace/notes.txt')}",
         claim="exists",
         status="verified",
         crossing_id=env.crossing_id,
@@ -324,7 +325,7 @@ def test_build_causal_trace_with_approval_and_task_links(tmp_path: Path) -> None
     env = build_envelope(
         tool="fs",
         verb="delete",
-        resource="path:C:/workspace/obsolete.txt",
+        resource=f"path:{native_absolute_path('workspace/obsolete.txt')}",
         params={},
         session_id="sess_002",
         agent_id="agent_cleanup",

@@ -14,13 +14,14 @@ import os
 import sys
 from ctypes import wintypes
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 
 class SecretsError(RuntimeError):
     """Raised when a secret cannot be retrieved, protected, or stored."""
 
 
-if sys.platform == "win32":
+if TYPE_CHECKING or sys.platform == "win32":
 
     class _DataBlob(ctypes.Structure):
         _fields_ = [

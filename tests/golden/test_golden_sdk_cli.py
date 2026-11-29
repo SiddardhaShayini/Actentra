@@ -11,15 +11,26 @@ from typer.testing import CliRunner
 from actentra import ActionBlockedError, Boundary
 from actentra_cli.main import app
 from actentra_core.envelope import ProvenanceItem, build_envelope
-from actentra_core.policy import load_policy_file
+from actentra_core.policy import PolicyPack, load_policy_file, load_policy_yaml
 from actentra_core.receipts import ReceiptStore, verify_log
 from actentra_core.verdict import Decision, Verdict
+from tests.path_helpers import native_workspace_resource
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+STARTER_POLICY = REPO_ROOT / "policies" / "examples" / "starter.yaml"
+
+
+def _starter_policy_for_workspace(workspace: Path) -> PolicyPack:
+    policy_text = STARTER_POLICY.read_text(encoding="utf-8").replace(
+        "path:C:/work", f"path:{workspace.as_posix()}"
+    )
+    return load_policy_yaml(policy_text)
 
 
 def test_benign_corpus_replay(tmp_path: Path) -> None:
-    policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    policy = _starter_policy_for_workspace(workspace)
     store = ReceiptStore(tmp_path / "receipts.db")
     boundary = Boundary(policy=policy, receipt_store=store, session_id="benign-eval")
 
@@ -33,7 +44,7 @@ def test_benign_corpus_replay(tmp_path: Path) -> None:
         env = build_envelope(
             tool=case["tool"],
             verb=case["verb"],
-            resource=case["resource"],
+            resource=native_workspace_resource(case["resource"], workspace),
             session_id="benign-eval",
         )
         dec = boundary.engine.evaluate(env)
@@ -41,7 +52,9 @@ def test_benign_corpus_replay(tmp_path: Path) -> None:
 
 
 def test_sdk_guard_and_hash_bound_approval(tmp_path: Path) -> None:
-    policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    policy = _starter_policy_for_workspace(workspace)
     db_path = tmp_path / "receipts.db"
     store = ReceiptStore(db_path)
 
@@ -59,7 +72,7 @@ def test_sdk_guard_and_hash_bound_approval(tmp_path: Path) -> None:
 
     # Without approval, ASK blocks execution
     with pytest.raises(ActionBlockedError) as exc_info:
-        write_note(r"C:\work\note.txt", "hello")
+        write_note(str(workspace / "note.txt"), "hello")
     assert exc_info.value.decision.verdict == Verdict.ASK
     assert executed == []
 
@@ -67,30 +80,30 @@ def test_sdk_guard_and_hash_bound_approval(tmp_path: Path) -> None:
     other_env = build_envelope(
         tool="fs.write",
         verb="write",
-        resource=r"path:C:\work\note.txt",
-        params={"path": r"C:\work\note.txt", "content": "different"},
+        resource=f"path:{workspace / 'note.txt'}",
+        params={"path": str(workspace / "note.txt"), "content": "different"},
         session_id="s-auth",
     )
     boundary.grant_approval(canonical_hash=other_env.canonical_hash, session_id="s-auth")
     with pytest.raises(ActionBlockedError):
-        write_note(r"C:\work\note.txt", "hello")
+        write_note(str(workspace / "note.txt"), "hello")
     assert executed == []
 
     # Pre-approve exact matching canonical hash -> executes once, then expires (one-time)
     exact_env = build_envelope(
         tool="fs.write",
         verb="write",
-        resource=r"path:C:\work\note.txt",
-        params={"path": r"C:\work\note.txt", "content": "hello"},
+        resource=f"path:{workspace / 'note.txt'}",
+        params={"path": str(workspace / "note.txt"), "content": "hello"},
         session_id="s-auth",
     )
     boundary.grant_approval(canonical_hash=exact_env.canonical_hash, session_id="s-auth")
-    assert write_note(r"C:\work\note.txt", "hello") == "ok"
+    assert write_note(str(workspace / "note.txt"), "hello") == "ok"
     assert len(executed) == 1
 
     # Second call without new approval is blocked again
     with pytest.raises(ActionBlockedError):
-        write_note(r"C:\work\note.txt", "hello")
+        write_note(str(workspace / "note.txt"), "hello")
 
     vr = verify_log(db_path)
     assert vr.ok is True
@@ -163,7 +176,7 @@ def test_cli_verify_and_archive_commands(tmp_path: Path) -> None:
     env = build_envelope(
         tool="fs.read",
         verb="read",
-        resource="path:C:/work/notes.txt",
+        resource=f"path:{tmp_path / 'work' / 'notes.txt'}",
         session_id="s1",
     )
     dec = Decision(

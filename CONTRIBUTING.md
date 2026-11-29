@@ -64,7 +64,7 @@ Do **not** open public GitHub issues for security vulnerabilities. Follow the pr
 
 ## Versioning & Release Process
 
-Actentra is currently in **pre-1.0 development** (`0.1.0a0` in [pyproject.toml](pyproject.toml)); see [CHANGELOG.md](CHANGELOG.md) for release history and [docs/README.md](docs/README.md) for the full documentation index.
+Actentra is currently in **pre-1.0 development** (`0.1.0a1` candidate in [pyproject.toml](pyproject.toml); initial `0.1.0a0` on PyPI); see [CHANGELOG.md](CHANGELOG.md) for release history and [docs/README.md](docs/README.md) for the full documentation index.
 - Releases are built with `uv build` and published to PyPI via Trusted Publishing in [`.github/workflows/publish.yml`](.github/workflows/publish.yml) when a release tag is pushed.
 
 ## License

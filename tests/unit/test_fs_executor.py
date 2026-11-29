@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -171,6 +172,9 @@ def test_scoped_fs_blocks_reparse_escape_via_realpath(
         tools.write_file("link_in/new.txt", "pwned")
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows junction behavior is tested on Windows"
+)
 def test_scoped_fs_blocks_windows_junction_escape_if_permitted(tmp_path: Path) -> None:
     import _winapi
 
@@ -212,3 +216,28 @@ def test_scoped_fs_blocks_symlink_escape_if_supported(tmp_path: Path) -> None:
 
     with pytest.raises(ExecutorError, match="escapes allowed base directory|Symlink"):
         tools.read_file("escape.txt")
+
+
+def test_fs_module_does_not_initialize_windll_on_posix() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import ctypes, sys\n"
+        "def fail_windll(*_a, **_kw):\n"
+        "    raise AssertionError('ctypes.WinDLL must not be called on non-Windows')\n"
+        "sys.platform = 'linux'\n"
+        "ctypes.WinDLL = fail_windll\n"
+        "import actentra\n"
+        "import actentra_executors.fs as fs_mod\n"
+        "assert fs_mod._kernel32 is None\n"
+        "assert fs_mod._INVALID_HANDLE_VALUE == -1\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

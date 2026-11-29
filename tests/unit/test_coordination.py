@@ -12,7 +12,6 @@ from typer.testing import CliRunner
 
 from actentra.boundary import ActionBlockedError, Boundary
 from actentra_cli.main import app
-from actentra_core.canonicalize import canonicalize_windows_path
 from actentra_core.coordination import (
     ResourceConflictError,
     ResourceLease,
@@ -25,6 +24,7 @@ from actentra_core.receipts import ReceiptStore
 from actentra_core.verdict import Verdict
 from actentra_executors.verifiers import WorkspaceFileVerifier
 from actentra_gateway.services import AppServices, ExecutorRegistry
+from tests.path_helpers import native_absolute_path
 
 runner = CliRunner()
 
@@ -54,7 +54,7 @@ def test_lease_schema_conformance_and_hash_integrity(tmp_path: Path) -> None:
         schema = json.load(f)
 
     lease = build_lease(
-        resource="path:C:/workspace/data/**",
+        resource=f"path:{native_absolute_path('workspace/data/**')}",
         owner_agent_id="agent-planner-01",
         session_id="session-coord-1",
         mode="exclusive",
@@ -72,7 +72,7 @@ def test_lease_schema_conformance_and_hash_integrity(tmp_path: Path) -> None:
     tampered = ResourceLease(
         lease_id=lease.lease_id,
         lease_version=lease.lease_version,
-        resource="path:C:/other/tampered/**",
+        resource=f"path:{native_absolute_path('other/tampered/**')}",
         owner_agent_id=lease.owner_agent_id,
         session_id=lease.session_id,
         mode=lease.mode,
@@ -87,18 +87,36 @@ def test_lease_schema_conformance_and_hash_integrity(tmp_path: Path) -> None:
 
 def test_resource_pattern_matching() -> None:
     # 1. Exact match (case-insensitive for paths)
-    assert resource_pattern_matches("path:C:/work/file.txt", "path:C:/work/file.txt")
-    assert resource_pattern_matches("path:C:/work/file.txt", "path:c:/WORK/file.txt")
+    assert resource_pattern_matches(
+        f"path:{native_absolute_path('work/file.txt')}",
+        f"path:{native_absolute_path('work/file.txt')}",
+    )
+    assert resource_pattern_matches(
+        f"path:{native_absolute_path('work/file.txt')}",
+        f"path:{native_absolute_path('WORK/file.txt')}",
+    )
 
     # 2. Wildcard pattern
-    assert resource_pattern_matches("path:C:/work/**", "path:C:/work/sub/file.txt")
-    assert resource_pattern_matches("path:C:/work/*", "path:C:/work/file.txt")
+    assert resource_pattern_matches(
+        f"path:{native_absolute_path('work/**')}",
+        f"path:{native_absolute_path('work/sub/file.txt')}",
+    )
+    assert resource_pattern_matches(
+        f"path:{native_absolute_path('work/*')}",
+        f"path:{native_absolute_path('work/file.txt')}",
+    )
 
     # 3. Directory prefix
-    assert resource_pattern_matches("path:C:/work/", "path:C:/work/sub/file.txt")
+    assert resource_pattern_matches(
+        f"path:{native_absolute_path('work')}/",
+        f"path:{native_absolute_path('work/sub/file.txt')}",
+    )
 
     # 4. Non-matching paths
-    assert not resource_pattern_matches("path:C:/work/**", "path:C:/other/file.txt")
+    assert not resource_pattern_matches(
+        f"path:{native_absolute_path('work/**')}",
+        f"path:{native_absolute_path('other/file.txt')}",
+    )
     assert not resource_pattern_matches("http://api.example.com/*", "http://other.com/call")
 
 
@@ -108,7 +126,7 @@ def test_lease_storage_and_exclusivity(tmp_path: Path) -> None:
 
     # Agent A acquires exclusive lease
     lease_a = build_lease(
-        resource="path:C:/work/repo/**",
+        resource=f"path:{native_absolute_path('work/repo/**')}",
         owner_agent_id="agent-a",
         session_id="sess-a",
         mode="exclusive",
@@ -118,14 +136,16 @@ def test_lease_storage_and_exclusivity(tmp_path: Path) -> None:
     assert store.count_leases(status="active") == 1
 
     # Conflict check: Agent B requesting overlapping resource
-    conflict = store.find_resource_conflict("path:C:/work/repo/main.py", agent_id="agent-b")
+    conflict = store.find_resource_conflict(
+        f"path:{native_absolute_path('work/repo/main.py')}", agent_id="agent-b"
+    )
     assert conflict is not None
     assert conflict.lease_id == lease_a.lease_id
     assert conflict.owner_agent_id == "agent-a"
 
     # Agent B attempting to acquire exclusive lease must be rejected
     lease_b = build_lease(
-        resource="path:C:/work/repo/main.py",
+        resource=f"path:{native_absolute_path('work/repo/main.py')}",
         owner_agent_id="agent-b",
         session_id="sess-b",
         mode="exclusive",
@@ -137,7 +157,7 @@ def test_lease_storage_and_exclusivity(tmp_path: Path) -> None:
 
     # Agent A acquiring sub-resource lease is permitted (same owner)
     lease_a2 = build_lease(
-        resource="path:C:/work/repo/sub/**",
+        resource=f"path:{native_absolute_path('work/repo/sub/**')}",
         owner_agent_id="agent-a",
         session_id="sess-a",
         mode="exclusive",
@@ -153,7 +173,7 @@ def test_shared_leases_coexistence(tmp_path: Path) -> None:
 
     # Agent A acquires shared lease
     l1 = build_lease(
-        resource="path:C:/data/shared/**",
+        resource=f"path:{native_absolute_path('data/shared/**')}",
         owner_agent_id="agent-reader-1",
         session_id="sess-1",
         mode="shared",
@@ -163,7 +183,7 @@ def test_shared_leases_coexistence(tmp_path: Path) -> None:
 
     # Agent B acquires shared lease on same resource -> Allowed
     l2 = build_lease(
-        resource="path:C:/data/shared/**",
+        resource=f"path:{native_absolute_path('data/shared/**')}",
         owner_agent_id="agent-reader-2",
         session_id="sess-2",
         mode="shared",
@@ -174,7 +194,7 @@ def test_shared_leases_coexistence(tmp_path: Path) -> None:
 
     # Agent C attempting exclusive lease on shared resource -> Conflict
     l3 = build_lease(
-        resource="path:C:/data/shared/file.txt",
+        resource=f"path:{native_absolute_path('data/shared/file.txt')}",
         owner_agent_id="agent-writer",
         session_id="sess-3",
         mode="exclusive",
@@ -190,7 +210,7 @@ def test_lease_expiration_and_release(tmp_path: Path) -> None:
 
     # Create lease with 1 second TTL
     lease = build_lease(
-        resource="path:C:/temp/**",
+        resource=f"path:{native_absolute_path('temp/**')}",
         owner_agent_id="agent-worker",
         session_id="sess-temp",
         mode="exclusive",
@@ -201,19 +221,21 @@ def test_lease_expiration_and_release(tmp_path: Path) -> None:
 
     # Active at time 1000.5
     assert lease.is_active(now=1000.5) is True
-    conflict = store.find_resource_conflict("path:C:/temp/f.txt", agent_id="other", now=1000.5)
+    conflict = store.find_resource_conflict(
+        f"path:{native_absolute_path('temp/f.txt')}", agent_id="other", now=1000.5
+    )
     assert conflict is not None
 
     # Expired at time 1002.0
     assert lease.is_active(now=1002.0) is False
     conflict_after = store.find_resource_conflict(
-        "path:C:/temp/f.txt", agent_id="other", now=1002.0
+        f"path:{native_absolute_path('temp/f.txt')}", agent_id="other", now=1002.0
     )
     assert conflict_after is None
 
     # Test explicit release
     lease2 = build_lease(
-        resource="path:C:/temp2/**",
+        resource=f"path:{native_absolute_path('temp2/**')}",
         owner_agent_id="agent-worker",
         session_id="sess-temp",
         mode="exclusive",
@@ -248,7 +270,7 @@ def test_boundary_sdk_coordination_enforcement(
 
     # Agent A acquires exclusive lease on workspace
     lease = b_agent_a.acquire_lease(
-        resource="path:C:/workspace/critical/**",
+        resource=f"path:{native_absolute_path('workspace/critical/**')}",
         mode="exclusive",
         ttl_seconds=120.0,
     )
@@ -260,7 +282,7 @@ def test_boundary_sdk_coordination_enforcement(
         b_agent_b.execute(
             tool="fs.write",
             verb="write",
-            resource="path:C:/workspace/critical/data.bin",
+            resource=f"path:{native_absolute_path('workspace/critical/data.bin')}",
             fn=lambda env, dec: "written",
         )
     assert exc_info.value.decision.verdict == Verdict.DENY
@@ -271,7 +293,7 @@ def test_boundary_sdk_coordination_enforcement(
     read_res = b_agent_b.execute(
         tool="fs.read",
         verb="read",
-        resource="path:C:/workspace/critical/data.bin",
+        resource=f"path:{native_absolute_path('workspace/critical/data.bin')}",
         fn=lambda env, dec: "read_ok",
     )
     assert read_res == "read_ok"
@@ -280,7 +302,7 @@ def test_boundary_sdk_coordination_enforcement(
     write_res = b_agent_a.execute(
         tool="fs.write",
         verb="write",
-        resource="path:C:/workspace/critical/data.bin",
+        resource=f"path:{native_absolute_path('workspace/critical/data.bin')}",
         fn=lambda env, dec: "alice_ok",
     )
     assert write_res == "alice_ok"
@@ -292,7 +314,7 @@ def test_boundary_sdk_coordination_enforcement(
     write_b_res = b_agent_b.execute(
         tool="fs.write",
         verb="write",
-        resource="path:C:/workspace/critical/data.bin",
+        resource=f"path:{native_absolute_path('workspace/critical/data.bin')}",
         fn=lambda env, dec: "bob_ok",
     )
     assert write_b_res == "bob_ok"
@@ -304,7 +326,7 @@ def test_postcondition_verification_in_boundary(
     ws_dir = tmp_path / "workspace"
     ws_dir.mkdir(parents=True, exist_ok=True)
     target_file = ws_dir / "output.txt"
-    target_res = f"path:{canonicalize_windows_path(str(target_file))}"
+    target_res = f"path:{target_file.resolve().as_posix()}"
 
     verifier = WorkspaceFileVerifier(ws_dir)
     db_path = tmp_path / "receipts.db"
@@ -363,7 +385,7 @@ def test_gateway_app_services_lease_coordination(
 
     # Acquire lease via services
     acq = services.acquire_resource_lease(
-        resource="path:C:/shared/db/**",
+        resource=f"path:{native_absolute_path('shared/db/**')}",
         owner_agent_id="agent-migrator",
         session_id="sess-mig",
         mode="exclusive",
@@ -379,7 +401,7 @@ def test_gateway_app_services_lease_coordination(
 
     # Conflict check via services
     conflict_acq = services.acquire_resource_lease(
-        resource="path:C:/shared/db/users.sql",
+        resource=f"path:{native_absolute_path('shared/db/users.sql')}",
         owner_agent_id="agent-writer",
         session_id="sess-w",
         mode="exclusive",
@@ -392,7 +414,7 @@ def test_gateway_app_services_lease_coordination(
         {
             "tool": "sqlite.query",
             "verb": "write",
-            "resource": "path:C:/shared/db/users.sql",
+            "resource": f"path:{native_absolute_path('shared/db/users.sql')}",
             "agent_id": "agent-writer",
             "session_id": "sess-w",
         }
@@ -409,7 +431,7 @@ def test_gateway_app_services_lease_coordination(
         {
             "tool": "sqlite.query",
             "verb": "write",
-            "resource": "path:C:/shared/db/users.sql",
+            "resource": f"path:{native_absolute_path('shared/db/users.sql')}",
             "agent_id": "agent-writer",
             "session_id": "sess-w",
         }
@@ -427,7 +449,7 @@ def test_cli_lease_commands(tmp_path: Path) -> None:
         [
             "lease",
             "acquire",
-            "path:C:/repo/**",
+            f"path:{native_absolute_path('repo/**')}",
             "--agent",
             "cli-agent",
             "--mode",

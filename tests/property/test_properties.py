@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -14,7 +16,8 @@ from actentra_core.canonicalize import (
     windows_path_join_safe,
 )
 from actentra_core.envelope import build_envelope
-from actentra_core.policy import PolicyEngine, load_policy_file
+from actentra_core.policy import PolicyEngine, load_policy_yaml
+from tests.path_helpers import native_absolute_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _RESERVED_WIN = {
@@ -34,6 +37,7 @@ _SAFE_SEGMENT = st.text(
 ).filter(lambda s: s.upper() not in _RESERVED_WIN)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path canonicalization is tested on Windows")
 @settings(max_examples=50, deadline=None)
 @given(
     drive=st.sampled_from(["C", "c", "D", "d"]),
@@ -48,6 +52,7 @@ def test_windows_path_canonicalization_is_idempotent(drive: str, segs: list[str]
     assert once.startswith(f"{drive.lower()}:/")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows path containment is tested on Windows")
 @settings(max_examples=50, deadline=None)
 @given(subpath=st.text(min_size=0, max_size=40))
 def test_windows_path_join_safe_never_escapes_base_dir(subpath: str) -> None:
@@ -84,8 +89,13 @@ def test_canonical_json_key_order_independent(pairs: list[tuple[str, object]]) -
     tool=st.sampled_from(["fs.read", "fs.write", "fs.delete", "http.post"]),
 )
 def test_policy_evaluation_is_deterministic(segs: list[str], verb: str, tool: str) -> None:
-    policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
-    resource = f"path:C:/work/{'/'.join(segs)}.txt"
+    policy_text = (REPO_ROOT / "policies" / "examples" / "starter.yaml").read_text(
+        encoding="utf-8"
+    )
+    policy_text = policy_text.replace("path:C:/work", f"path:{native_absolute_path('work')}")
+    policy = load_policy_yaml(policy_text)
+    relative_path = f"work/{'/'.join(segs)}.txt"
+    resource = f"path:{native_absolute_path(relative_path)}"
     env1 = build_envelope(tool=tool, verb=verb, resource=resource, session_id="prop-s1")
     env2 = build_envelope(tool=tool, verb=verb, resource=resource, session_id="prop-s1")
 

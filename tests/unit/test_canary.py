@@ -8,6 +8,7 @@ from actentra_core.canary import run_policy_canary
 from actentra_core.envelope import build_envelope
 from actentra_core.policy import PolicyEngine, load_policy_yaml
 from actentra_core.receipts import ReceiptStore
+from tests.path_helpers import native_absolute_path
 
 
 def test_policy_canary_shift_detection(tmp_path: Path) -> None:
@@ -42,13 +43,19 @@ rules:
 
     # 2. fs.read (allow)
     env2 = build_envelope(
-        tool="fs.read", verb="read", resource="path:C:/work/a.txt", session_id="s1"
+        tool="fs.read",
+        verb="read",
+        resource=f"path:{native_absolute_path('work/a.txt')}",
+        session_id="s1",
     )
     store.record_decision(env2, engine.evaluate(env2))
 
     # 3. fs.write (ask)
     env3 = build_envelope(
-        tool="fs.write", verb="write", resource="path:C:/work/b.txt", session_id="s1"
+        tool="fs.write",
+        verb="write",
+        resource=f"path:{native_absolute_path('work/b.txt')}",
+        session_id="s1",
     )
     store.record_decision(env3, engine.evaluate(env3))
 

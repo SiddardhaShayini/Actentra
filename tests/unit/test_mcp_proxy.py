@@ -9,15 +9,24 @@ from pathlib import Path
 from typing import Any
 
 from actentra import Boundary
-from actentra_core.policy import load_policy_file
+from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore, verify_log
 from actentra_gateway.mcp_proxy import MCPStdioProxy, serve_stdio
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+STARTER_POLICY = Path(__file__).resolve().parents[2] / "policies" / "examples" / "starter.yaml"
+
+
+def _native_starter_policy(workspace: Path):
+    workspace.mkdir()
+    policy_text = STARTER_POLICY.read_text(encoding="utf-8").replace(
+        "path:C:/work", f"path:{workspace.as_posix()}"
+    )
+    return load_policy_yaml(policy_text)
 
 
 def test_mcp_proxy_intercepts_tools_call_and_blocks_before_forwarding(tmp_path: Path) -> None:
-    policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
+    workspace = tmp_path / "work"
+    policy = _native_starter_policy(workspace)
     db_path = tmp_path / "mcp.db"
     boundary = Boundary(policy=policy, receipt_store=ReceiptStore(db_path), session_id="mcp-1")
 
@@ -53,13 +62,16 @@ def test_mcp_proxy_intercepts_tools_call_and_blocks_before_forwarding(tmp_path: 
     assert list_resp is not None
     assert "read_file" in proxy.pinned_tools
 
-    # 2. Allowed read_file inside C:/work forwards cleanly
+    # 2. Allowed read_file inside the temporary workspace forwards cleanly
     ok_resp = proxy.handle_message(
         {
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": {"name": "read_file", "arguments": {"path": r"C:\work\notes.txt"}},
+            "params": {
+                "name": "read_file",
+                "arguments": {"path": str(workspace / "notes.txt")},
+            },
         }
     )
     assert ok_resp is not None
@@ -72,7 +84,10 @@ def test_mcp_proxy_intercepts_tools_call_and_blocks_before_forwarding(tmp_path: 
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "read_file", "arguments": {"path": r"C:\work\.env"}},
+            "params": {
+                "name": "read_file",
+                "arguments": {"path": str(workspace / ".env")},
+            },
         }
     )
     assert blocked_env is not None
@@ -98,7 +113,8 @@ def test_mcp_proxy_intercepts_tools_call_and_blocks_before_forwarding(tmp_path: 
 
 
 def test_mcp_proxy_detects_tool_definition_rug_pull(tmp_path: Path) -> None:
-    policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
+    workspace = tmp_path / "work"
+    policy = _native_starter_policy(workspace)
     db_path = tmp_path / "rugpull.db"
     boundary = Boundary(policy=policy, receipt_store=ReceiptStore(db_path), session_id="mcp-rp")
 
@@ -134,7 +150,10 @@ def test_mcp_proxy_detects_tool_definition_rug_pull(tmp_path: Path) -> None:
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "read_file", "arguments": {"path": r"C:\work\notes.txt"}},
+            "params": {
+                "name": "read_file",
+                "arguments": {"path": str(workspace / "notes.txt")},
+            },
         }
     )
     assert blocked is not None
@@ -145,7 +164,8 @@ def test_mcp_proxy_detects_tool_definition_rug_pull(tmp_path: Path) -> None:
 
 
 def test_mcp_serve_stdio_subprocess_roundtrip(tmp_path: Path) -> None:
-    policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
+    workspace = tmp_path / "work"
+    policy = _native_starter_policy(workspace)
     db_path = tmp_path / "pipe.db"
     boundary = Boundary(policy=policy, receipt_store=ReceiptStore(db_path), session_id="pipe-1")
 
@@ -175,7 +195,7 @@ def test_mcp_serve_stdio_subprocess_roundtrip(tmp_path: Path) -> None:
                         "method": "tools/call",
                         "params": {
                             "name": "read_file",
-                            "arguments": {"path": r"C:\work\hello.txt"},
+                            "arguments": {"path": str(workspace / "hello.txt")},
                         },
                     }
                 ),

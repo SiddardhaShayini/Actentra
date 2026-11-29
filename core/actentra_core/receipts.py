@@ -1755,14 +1755,15 @@ class ReceiptStore:
         """Resolve a pending approval to approved or rejected (single-use)."""
         self.cleanup_expired_approvals()
         new_status = "approved" if approved else "rejected"
+        now = time.time()
         now_iso = utc_now_iso()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
             cur = conn.execute(
                 "UPDATE pending_approvals SET status = ?, resolution_ts = ?, approver_id = ? "
-                "WHERE crossing_id = ? AND status = 'pending';",
-                (new_status, now_iso, approver_id, crossing_id),
+                "WHERE crossing_id = ? AND status = 'pending' AND expires_at > ?;",
+                (new_status, now_iso, approver_id, crossing_id, now),
             )
             if cur.rowcount == 0:
                 conn.execute("ROLLBACK;")

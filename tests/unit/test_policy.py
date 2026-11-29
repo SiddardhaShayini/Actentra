@@ -18,6 +18,7 @@ from actentra_core.policy import (
     load_policy_yaml,
 )
 from actentra_core.verdict import Verdict
+from tests.path_helpers import native_absolute_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,7 +39,7 @@ def test_starter_policy_and_envelope_validate_against_json_schemas() -> None:
     env = build_envelope(
         tool="fs.read",
         verb="read",
-        resource=r"path:C:\work\notes.txt",
+        resource=f"path:{native_absolute_path('work/notes.txt')}",
         user_goal="Read notes",
         provenance=[ProvenanceItem(source="cli", trust="trusted")],
     )
@@ -102,7 +103,10 @@ rules:
 
     engine = PolicyEngine(policy, clock=lambda: now[0])
     env = build_envelope(
-        tool="fs.read", verb="read", resource="path:C:/work/a.txt", session_id="s1"
+        tool="fs.read",
+        verb="read",
+        resource=f"path:{native_absolute_path('work/a.txt')}",
+        session_id="s1",
     )
     assert engine.evaluate(env).verdict == Verdict.ALLOW
     assert engine.evaluate(env).verdict == Verdict.ALLOW
@@ -112,7 +116,10 @@ rules:
 
     # Another session still has its own budget
     env_s2 = build_envelope(
-        tool="fs.read", verb="read", resource="path:C:/work/a.txt", session_id="s2"
+        tool="fs.read",
+        verb="read",
+        resource=f"path:{native_absolute_path('work/a.txt')}",
+        session_id="s2",
     )
     assert engine.evaluate(env_s2).verdict == Verdict.ALLOW
 
@@ -131,7 +138,9 @@ rules: []
 """
     )
     store = PolicyStore(policy)
-    env = build_envelope(tool="fs.write", verb="write", resource="path:C:/work/x.txt")
+    env = build_envelope(
+        tool="fs.write", verb="write", resource=f"path:{native_absolute_path('work/x.txt')}"
+    )
     dec = store.engine.evaluate(env)
     assert dec.shadow is True
     assert dec.verdict == Verdict.ALLOW
@@ -152,8 +161,12 @@ rules:
     store = PolicyStore(policy)
     store.engine.freeze()
 
-    read_env = build_envelope(tool="fs.read", verb="read", resource="path:C:/work/a.txt")
-    write_env = build_envelope(tool="fs.write", verb="write", resource="path:C:/work/a.txt")
+    read_env = build_envelope(
+        tool="fs.read", verb="read", resource=f"path:{native_absolute_path('work/a.txt')}"
+    )
+    write_env = build_envelope(
+        tool="fs.write", verb="write", resource=f"path:{native_absolute_path('work/a.txt')}"
+    )
     assert store.engine.evaluate(read_env).verdict == Verdict.ALLOW
     assert store.engine.evaluate(write_env).verdict == Verdict.DENY
     assert store.engine.evaluate(write_env).rule_id == "kill-switch:frozen"

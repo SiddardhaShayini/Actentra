@@ -32,6 +32,7 @@ from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_gateway.http_service import DeploymentMode, create_gateway_server
 from actentra_gateway.services import AppServices
+from tests.path_helpers import native_absolute_path
 
 _POLICY = """
 version: 1
@@ -243,7 +244,13 @@ def test_checkpoint_tampering_rollback_key_rotation_and_revocation(tmp_path: Pat
         checkpoint_anchor=anchor,
         key_ring=ring,
     )
-    svc.submit_crossing({"tool": "fs.read", "verb": "read", "resource": "path:C:/w/a.txt"})
+    svc.submit_crossing(
+        {
+            "tool": "fs.read",
+            "verb": "read",
+            "resource": f"path:{native_absolute_path('w/a.txt')}",
+        }
+    )
     cp1 = svc.create_checkpoint(priv1)
     assert cp1.checkpoint_seq == 1
 
@@ -258,7 +265,13 @@ def test_checkpoint_tampering_rollback_key_rotation_and_revocation(tmp_path: Pat
     # Key rotation: retire key1, activate key2
     rec2 = create_key_record(pub2)
     ring.rotate_key(rec2, retire_existing=True)
-    svc.submit_crossing({"tool": "fs.read", "verb": "read", "resource": "path:C:/w/b.txt"})
+    svc.submit_crossing(
+        {
+            "tool": "fs.read",
+            "verb": "read",
+            "resource": f"path:{native_absolute_path('w/b.txt')}",
+        }
+    )
     cp2 = svc.create_checkpoint(priv2)
     assert cp2.checkpoint_seq == 2
     assert svc.verify_audit_log()["ok"] is True

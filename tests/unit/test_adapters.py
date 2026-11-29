@@ -18,20 +18,20 @@ from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore, verify_log
 
 
-def _sample_boundary(db_path: Path) -> Boundary:
+def _sample_boundary(db_path: Path, workspace: Path) -> Boundary:
     policy = load_policy_yaml(
-        """
+        f"""
 version: 1
-defaults: { verdict: deny }
+defaults: {{ verdict: deny }}
 rules:
   - id: allow-calc
-    match: { tool: calculate, verb: read }
+    match: {{ tool: calculate, verb: read }}
     verdict: allow
   - id: allow-file-read
-    match: { tool: read_file, verb: read, resource: "path:C:/work/**" }
+    match: {{ tool: read_file, verb: read, resource: "path:{workspace.as_posix()}/**" }}
     verdict: allow
   - id: ask-file-write
-    match: { tool: write_file, verb: write }
+    match: {{ tool: write_file, verb: write }}
     verdict: ask
     reason: "File writing requires approval"
 """
@@ -41,7 +41,9 @@ rules:
 
 def test_function_calling_adapter_openai_format(tmp_path: Path) -> None:
     db_path = tmp_path / "fc.db"
-    boundary = _sample_boundary(db_path)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    boundary = _sample_boundary(db_path, workspace)
     adapter = FunctionCallAdapter(boundary)
 
     # Register tools
@@ -81,7 +83,7 @@ def test_function_calling_adapter_openai_format(tmp_path: Path) -> None:
         "type": "function",
         "function": {
             "name": "read_file",
-            "arguments": json.dumps({"path": r"C:\work\report.txt"}),
+            "arguments": json.dumps({"path": str(workspace / "report.txt")}),
         },
     }
     resp_read = adapter.execute_call(call_read)
@@ -94,7 +96,7 @@ def test_function_calling_adapter_openai_format(tmp_path: Path) -> None:
         "type": "function",
         "function": {
             "name": "write_file",
-            "arguments": json.dumps({"path": r"C:\work\out.txt", "content": "hi"}),
+            "arguments": json.dumps({"path": str(workspace / "out.txt"), "content": "hi"}),
         },
     }
     resp_write = adapter.execute_call(call_write)
@@ -119,7 +121,10 @@ def test_function_calling_adapter_openai_format(tmp_path: Path) -> None:
     with pytest.raises(ActionBlockedError):
         # Non-matching hash fails
         adapter.execute_call(
-            {"name": "write_file", "arguments": {"path": r"C:\work\other.txt", "content": "x"}}
+            {
+                "name": "write_file",
+                "arguments": {"path": str(workspace / "other.txt"), "content": "x"},
+            }
         )
 
     vr = verify_log(db_path)
@@ -140,7 +145,9 @@ class MockLangChainTool:
 
 def test_langchain_tool_wrapper(tmp_path: Path) -> None:
     db_path = tmp_path / "lc.db"
-    boundary = _sample_boundary(db_path)
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    boundary = _sample_boundary(db_path, workspace)
 
     raw_tool = MockLangChainTool(
         name="read_file",
@@ -153,16 +160,18 @@ def test_langchain_tool_wrapper(tmp_path: Path) -> None:
     assert wrapped.description == "Read workspace file"
 
     # invoke() allowed
-    out = wrapped.invoke({"path": r"C:\work\doc.txt"})
-    assert out == "data from C:\\work\\doc.txt"
+    doc_path = workspace / "doc.txt"
+    out = wrapped.invoke({"path": str(doc_path)})
+    assert out == f"data from {doc_path}"
 
     # run() allowed
-    out2 = wrapped.run(path=r"C:\work\notes.txt")
-    assert out2 == "data from C:\\work\\notes.txt"
+    notes_path = workspace / "notes.txt"
+    out2 = wrapped.run(path=str(notes_path))
+    assert out2 == f"data from {notes_path}"
 
     # Blocked call outside workspace
     with pytest.raises(ActionBlockedError):
-        wrapped.invoke({"path": r"C:\outside\secret.txt"})
+        wrapped.invoke({"path": str(tmp_path / "outside" / "secret.txt")})
 
     vr = verify_log(db_path)
     assert vr.ok is True

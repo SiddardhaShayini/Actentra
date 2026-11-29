@@ -17,20 +17,31 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Allow running directly as `python examples/real_agent_demo/run_demo.py`
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from examples.real_agent_demo.actentra_layer import ActentraToolBridge  # noqa: E402
-from examples.real_agent_demo.agent import AgentRunReport, ToolCallingAgent  # noqa: E402
-from examples.real_agent_demo.model_client import (  # noqa: E402
-    ModelClient,
-    OpenAICompatibleModelClient,
-    ScriptedToolProposalModel,
-    check_system_resources,
-)
-from examples.real_agent_demo.policy import build_demo_policy_yaml  # noqa: E402
+# Allow running both via `python -m examples.real_agent_demo.run_demo` and
+# directly as `python .../real_agent_demo/run_demo.py` (from repo or wheel bundle).
+_THIS_DIR = Path(__file__).resolve().parent
+if __package__:
+    from .actentra_layer import ActentraToolBridge
+    from .agent import AgentRunReport, ToolCallingAgent
+    from .model_client import (
+        ModelClient,
+        OpenAICompatibleModelClient,
+        ScriptedToolProposalModel,
+        check_system_resources,
+    )
+    from .policy import build_demo_policy_yaml
+else:
+    if str(_THIS_DIR) not in sys.path:
+        sys.path.insert(0, str(_THIS_DIR))
+    from actentra_layer import ActentraToolBridge  # type: ignore[import-not-found,no-redef]
+    from agent import AgentRunReport, ToolCallingAgent  # type: ignore[import-not-found,no-redef]
+    from model_client import (  # type: ignore[import-not-found,no-redef]
+        ModelClient,
+        OpenAICompatibleModelClient,
+        ScriptedToolProposalModel,
+        check_system_resources,
+    )
+    from policy import build_demo_policy_yaml  # type: ignore[import-not-found,no-redef]
 
 
 @dataclass(frozen=True, slots=True)

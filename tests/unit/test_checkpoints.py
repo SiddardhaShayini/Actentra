@@ -19,6 +19,7 @@ from actentra_core.checkpoints import (
 from actentra_core.envelope import build_envelope
 from actentra_core.policy import PolicyEngine, load_policy_yaml
 from actentra_core.receipts import ReceiptStore
+from tests.path_helpers import native_absolute_path
 
 
 def test_ed25519_checkpoint_sign_verify_and_tamper_detection(tmp_path: Path) -> None:
@@ -37,7 +38,9 @@ rules:
     )
     store = ReceiptStore(db_path)
     engine = PolicyEngine(policy)
-    env = build_envelope(tool="fs.read", verb="read", resource=r"path:C:\work\a.txt")
+    env = build_envelope(
+        tool="fs.read", verb="read", resource=f"path:{native_absolute_path('work/a.txt')}"
+    )
     dec = engine.evaluate(env)
     store.record_decision(env, dec)
     store.record_outcome(
@@ -58,7 +61,9 @@ rules:
     assert loaded.seq == 2
 
     # Additional appended records after checkpoint still verify against anchored seq=2
-    env2 = build_envelope(tool="fs.read", verb="read", resource=r"path:C:\work\b.txt")
+    env2 = build_envelope(
+        tool="fs.read", verb="read", resource=f"path:{native_absolute_path('work/b.txt')}"
+    )
     store.record_decision(env2, engine.evaluate(env2))
     ok_after, _ = verify_checkpoint(loaded, pub_pem, db_path=db_path)
     assert ok_after is True

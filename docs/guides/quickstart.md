@@ -36,8 +36,21 @@ pip install -e ".[dev]"
 Verify installation:
 
 ```powershell
-uv run actentra --help
-uv run python -c "from actentra import Boundary, path_resource; print('Actentra ready')"
+actentra --help
+actentra --version
+actentra provenance
+python -c "import actentra; from actentra import Boundary, path_resource; print('Actentra ready:', actentra.__version__)"
+```
+
+Access bundled runnable examples and docs directly from an installed wheel (without cloning the repository):
+
+```powershell
+actentra examples list
+actentra examples run minimal_file_write
+actentra examples run minimal_blocked_action
+actentra examples export ./actentra-examples
+actentra docs list
+actentra docs show quickstart
 ```
 
 ---
@@ -127,10 +140,11 @@ You can also register additional built-in executors on any `Boundary`:
 - `boundary.register_http(allowed_hosts=[...])` — `http.get`, `http.post`, `http.request` (SSRF & DNS-rebinding defended)
 - `boundary.register_executor("my.tool", fn)` — custom `Callable[[ActionEnvelope, Decision], Any]`
 
-See runnable scripts in [`examples/`](../../examples/):
+See runnable scripts bundled with the package (`actentra examples list`) and in [`examples/`](../../examples/):
 - [`examples/minimal_file_write.py`](../../examples/minimal_file_write.py)
 - [`examples/minimal_blocked_action.py`](../../examples/minimal_blocked_action.py)
 - [`examples/agent_function_calling.py`](../../examples/agent_function_calling.py)
+- [`examples/real_agent_demo/run_demo.py`](../../examples/real_agent_demo/run_demo.py)
 
 ---
 
@@ -138,15 +152,18 @@ See runnable scripts in [`examples/`](../../examples/):
 
 ```powershell
 # Generate a starter policy scoped to your current workspace
-uv run actentra init --workspace .
-uv run actentra policy check actentra.policy.yaml
+actentra init --workspace .
+actentra policy check actentra.policy.yaml
 
-# Simulate an allowed read vs. a blocked .env read
-uv run actentra dry-run -p actentra.policy.yaml -t fs.read -r "path:C:/work/notes.txt" -v read
-uv run actentra dry-run -p actentra.policy.yaml -t fs.read -r "path:C:/work/.env" -v read
+# Compute canonical path resources for the current workspace and simulate allow vs. deny
+python -c "from actentra import path_resource; print(path_resource('notes.txt'))"
+actentra dry-run -p actentra.policy.yaml -t fs.read -r "<printed-path-resource-for-notes>" -v read
+
+python -c "from actentra import path_resource; print(path_resource('.env'))"
+actentra dry-run -p actentra.policy.yaml -t fs.read -r "<printed-path-resource-for-env>" -v read
 
 # Verify SQLite hash-chain & envelope integrity
-uv run actentra verify-log receipts.db -e
+actentra verify-log receipts.db -e
 ```
 
 ---

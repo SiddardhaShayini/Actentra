@@ -13,6 +13,7 @@ from actentra_core.envelope import ProvenanceItem
 from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_core.verdict import Verdict
+from tests.path_helpers import native_absolute_path
 
 
 def test_dry_run_simulation(tmp_path: Path) -> None:
@@ -40,7 +41,7 @@ rules:
     dec1 = boundary.dry_run(
         tool="fs.read",
         verb="read",
-        resource="path:C:/work/notes.txt",
+        resource=f"path:{native_absolute_path('work/notes.txt')}",
         record_receipt=False,
     )
     assert dec1.verdict == Verdict.ALLOW
@@ -168,7 +169,7 @@ rules:
             "--verb",
             "read",
             "--resource",
-            "path:C:/work/notes.txt",
+            f"path:{native_absolute_path('work/notes.txt')}",
         ],
     )
     assert res_dry.exit_code == 0

@@ -12,6 +12,7 @@ from actentra_core.envelope import build_envelope
 from actentra_core.policy import PolicyStore, PolicyValidationError, load_policy_yaml
 from actentra_core.receipts import ReceiptError, ReceiptStore, verify_log
 from actentra_core.verdict import Verdict
+from tests.path_helpers import native_absolute_path
 
 
 def test_receipt_write_failure_prevents_execution_invariant_i5(
@@ -46,7 +47,7 @@ rules:
         boundary.execute(
             tool="fs.read",
             verb="read",
-            resource=r"path:C:\work\file.txt",
+            resource=f"path:{native_absolute_path('work/file.txt')}",
             fn=target,
         )
     assert exc_info.value.decision.verdict == Verdict.HOLD
@@ -74,7 +75,7 @@ rules:
     env = build_envelope(
         tool="fs.write",
         verb="write",
-        resource=r"path:C:\work\out.txt",
+        resource=f"path:{native_absolute_path('work/out.txt')}",
         session_id="session-a",
     )
 
@@ -84,7 +85,7 @@ rules:
         boundary.execute(
             tool="fs.write",
             verb="write",
-            resource=r"path:C:\work\out.txt",
+            resource=f"path:{native_absolute_path('work/out.txt')}",
             fn=lambda _e, _d: "ok",
         )
 
@@ -95,7 +96,7 @@ rules:
         boundary.execute(
             tool="fs.write",
             verb="write",
-            resource=r"path:C:\work\out.txt",
+            resource=f"path:{native_absolute_path('work/out.txt')}",
             fn=lambda _e, _d: "ok",
         )
 
@@ -150,7 +151,7 @@ rules:
         boundary.execute(
             tool="fs.read",
             verb="read",
-            resource=r"path:C:\work\a.txt",
+            resource=f"path:{native_absolute_path('work/a.txt')}",
             fn=crashing_fn,
         )
 

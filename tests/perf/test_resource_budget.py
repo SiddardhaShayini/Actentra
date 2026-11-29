@@ -10,6 +10,7 @@ import psutil
 
 from actentra_core.envelope import build_envelope
 from actentra_core.policy import PolicyEngine, load_policy_file
+from tests.path_helpers import native_absolute_path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -17,7 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def test_kernel_rss_and_decision_latency_within_budget() -> None:
     policy = load_policy_file(REPO_ROOT / "policies" / "examples" / "starter.yaml")
     engine = PolicyEngine(policy)
-    env = build_envelope(tool="fs.read", verb="read", resource=r"path:C:\work\doc.txt")
+    env = build_envelope(
+        tool="fs.read", verb="read", resource=f"path:{native_absolute_path('work/doc.txt')}"
+    )
 
     # Warm up once
     engine.evaluate(env)
@@ -80,7 +83,7 @@ def test_receipt_store_append_and_query_latency(tmp_path: Path) -> None:
         env = build_envelope(
             tool="fs.read",
             verb="read",
-            resource=f"path:C:/work/file_{i}.txt",
+            resource=f"path:{native_absolute_path(f'work/file_{i}.txt')}",
             session_id="perf-session",
         )
         dec = Decision(

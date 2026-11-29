@@ -27,6 +27,7 @@ from actentra_core.warrants import (
     WarrantRegistry,
     issue_warrant,
 )
+from tests.path_helpers import native_absolute_path
 
 _POLICY_YAML = """\
 version: 1
@@ -114,7 +115,7 @@ def test_warrant_quota_resists_cache_eviction_attack(tmp_path: Path) -> None:
     target_warrant = issue_warrant(
         holder="agent-victim",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/data/**"],
+        allowed_resources=[f"path:{native_absolute_path('data')}/**"],
         privkey_pem=priv,
         issuer_id="root",
         ttl_seconds=3600.0,
@@ -132,7 +133,7 @@ def test_warrant_quota_resists_cache_eviction_attack(tmp_path: Path) -> None:
     res = boundary.execute(
         tool="fs.read",
         verb="read",
-        resource="path:C:/data/config.json",
+        resource=f"path:{native_absolute_path('data/config.json')}",
         warrant=target_warrant,
         fn=lambda env, dec: "conf",
     )
@@ -145,7 +146,7 @@ def test_warrant_quota_resists_cache_eviction_attack(tmp_path: Path) -> None:
         dummy_warrant = issue_warrant(
             holder="agent-victim",
             allowed_tools=["fs.read"],
-            allowed_resources=["path:C:/data/**"],
+            allowed_resources=[f"path:{native_absolute_path('data')}/**"],
             privkey_pem=priv,
             issuer_id="flood",
             ttl_seconds=3600.0,
@@ -160,7 +161,7 @@ def test_warrant_quota_resists_cache_eviction_attack(tmp_path: Path) -> None:
         boundary.execute(
             tool="fs.read",
             verb="read",
-            resource="path:C:/data/config.json",
+            resource=f"path:{native_absolute_path('data/config.json')}",
             warrant=target_warrant,
             fn=lambda env, dec: "should-not-run",
         )
@@ -271,7 +272,7 @@ def test_warrant_issuance_registration(tmp_path: Path) -> None:
     warrant = issue_warrant(
         holder="agent-lead",
         allowed_tools=["fs.read"],
-        allowed_resources=["path:C:/logs/**"],
+        allowed_resources=[f"path:{native_absolute_path('logs')}/**"],
         privkey_pem=priv,
         issuer_id="security-ops",
         max_uses=5,
