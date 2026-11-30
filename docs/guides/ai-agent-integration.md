@@ -131,7 +131,7 @@ egress_msg = adapter.execute_call(
 print("Blocked egress:", egress_msg)
 ```
 
-See also [examples/agent_function_calling.py](../../examples/agent_function_calling.py) and the live LLM demo in [examples/real_agent_demo/](../../examples/real_agent_demo/README.md).
+See also [examples/minimal_agent_integration.py](../../examples/minimal_agent_integration.py), [examples/agent_function_calling.py](../../examples/agent_function_calling.py), and the live LLM demo in [examples/real_agent_demo/](../../examples/real_agent_demo/README.md).
 
 ### B. LangChain Tools (`LangChainToolWrapper` / `wrap_langchain_tool`)
 

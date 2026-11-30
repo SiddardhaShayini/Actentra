@@ -383,6 +383,9 @@ def test_cli_init_workspace_creates_valid_scoped_policy(tmp_path: Path) -> None:
     [
         "minimal_file_write.py",
         "minimal_blocked_action.py",
+        "policy_approvals_receipts.py",
+        "minimal_agent_integration.py",
+        "mcp_stdio_example.py",
         "gateway_http_example.py",
         "agent_function_calling.py",
     ],
@@ -408,7 +411,32 @@ def test_examples_run_end_to_end(script_name: str, tmp_path: Path) -> None:
         assert "Verified        : True" in proc.stdout
     elif script_name == "minimal_blocked_action.py":
         assert "Blocked as expected" in proc.stdout
+    elif script_name == "policy_approvals_receipts.py":
+        assert "Validation error caught:" in proc.stdout
+        assert "Hash-chain integrity     : ok=True" in proc.stdout
+    elif script_name == "minimal_agent_integration.py":
+        assert "Actentra ALLOW -> executed:" in proc.stdout
+        assert "Actentra APPROVED -> status=success, verified=True" in proc.stdout
+        assert "Hash-chain integrity: ok=True" in proc.stdout
+    elif script_name == "mcp_stdio_example.py":
+        assert "[2] Allowed tools/call: MCP workspace notes." in proc.stdout
+        assert "[4] Tampered tools/call blocked:" in proc.stdout
+        assert "Hash-chain integrity: ok=True" in proc.stdout
     elif script_name == "gateway_http_example.py":
         assert "[POST /v1/crossings ALLOW]" in proc.stdout
         assert "[POST /v1/crossings DENY ]" in proc.stdout
         assert json.dumps("ok")  # keep json import used
+
+
+def test_cli_init_defaults_to_target_directory(tmp_path: Path) -> None:
+    runner = CliRunner()
+    target_dir = tmp_path / "portable_proj"
+    res = runner.invoke(app, ["init", str(target_dir)])
+    assert res.exit_code == 0, res.output
+    policy_file = target_dir / "actentra.policy.yaml"
+    assert policy_file.exists()
+    content = policy_file.read_text(encoding="utf-8")
+    assert "policy_id: local-default" in content
+    assert "C:/work/**" not in content
+    assert "portable_proj" in content
+

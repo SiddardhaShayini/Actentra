@@ -105,13 +105,15 @@ rules:
     match:
       tool: fs.write
       verb: write
-      resource: "path:C:/work/**"
+      resource: "path:/path/to/workspace/**"
     verdict: ask
     constraints:
       require_postcondition: true
       postcondition: digest_match
     reason: "Writes require approval and digest verification"
 ```
+
+See the [Policy Reference](../reference/policy-reference.md) for full rule syntax, risk tags, taint, resource scopes, and `PolicyValidationError` details.
 
 Validate policies before deployment with:
 ```powershell

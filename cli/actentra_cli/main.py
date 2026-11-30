@@ -176,11 +176,15 @@ rules:
 """
 
 
-def _build_init_workspace_policy(workspace_root: Path) -> str:
+def _build_init_workspace_policy(
+    workspace_root: Path,
+    *,
+    policy_id: str = "local-workspace",
+) -> str:
     canon = canonicalize_windows_path(str(workspace_root.resolve()), resolve_fs=True)
     return f"""\
 version: 1
-policy_id: local-workspace
+policy_id: {policy_id}
 mode: enforce
 
 defaults:
@@ -262,13 +266,11 @@ def init(
         typer.echo(f"Policy file already exists: {target} (use --force to overwrite)", err=True)
         raise typer.Exit(code=1)
     directory.mkdir(parents=True, exist_ok=True)
-    content = (
-        _build_init_workspace_policy(workspace)
-        if workspace is not None
-        else _DEFAULT_STARTER_POLICY
-    )
+    scoped_workspace = workspace if workspace is not None else directory
+    policy_id = "local-workspace" if workspace is not None else "local-default"
+    content = _build_init_workspace_policy(scoped_workspace, policy_id=policy_id)
     target.write_text(content, encoding="utf-8")
-    typer.echo(f"Created starter policy: {target}")
+    typer.echo(f"Created starter policy: {target} (scoped to {scoped_workspace.resolve()})")
     typer.echo(f"Next: actentra policy check {target}")
 
 

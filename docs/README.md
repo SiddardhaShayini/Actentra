@@ -20,9 +20,13 @@ Welcome to the Actentra documentation. Actentra is a lightweight, local-first de
 
 ## Guides & Reference
 
-- **[AI-Agent Integration Guide](guides/ai-agent-integration.md)** — 9-step agent-to-Actentra workflow, `FunctionCallAdapter`, `LangChainToolWrapper`, `MCPStdioProxy`, and enforcement boundaries.
+- **[AI-Agent Integration Guide](guides/ai-agent-integration.md)** — 9-step agent-to-Actentra workflow, `FunctionCallAdapter`, `LangChainToolWrapper`, and enforcement boundaries.
+- **[MCP Integration Guide](guides/mcp-integration.md)** — `MCPStdioProxy`, `actentra mcp-proxy`, `tools/list` SHA-256 pinning, and tool mapping.
 - **[Developer Guide](guides/developer-guide.md)** — Custom executors, YAML policies, approval workflows, evidence verification, error handling, and deployment configuration.
-- **[Public API Reference](../docs/reference/api-reference.md)** — Public Python SDK (`actentra`) and CLI (`actentra`) reference with signatures, errors, and security notes.
+- **[Policy Reference](reference/policy-reference.md)** — `ALLOW`, `DENY`, `ASK`, `HOLD`, deny-overrides precedence, resource scopes, risk tags, taint, and validation errors.
+- **[Public API Reference](reference/api-reference.md)** — Public Python SDK (`actentra`) reference with signatures, errors, and security notes.
+- **[CLI Reference](reference/cli-reference.md)** — `actentra` CLI commands for setup, policy checking, dry-run, serving, MCP proxy, audit verification, and examples.
+- **[Examples Catalog](../examples/README.md)** — Runnable Beginner, Intermediate, Advanced, and Specialized examples.
 - **[Deployment Guide](guides/deployment.md)** — Local dev, embedded usage, remote gateway with TLS/mTLS, principal mappings, SQLite WAL, filesystem confinement, external checkpoints, monitoring, backup/recovery, and controlled-pilot restrictions.
 - **[Production Reliability Guide](architecture/deployment-reliability.md)** — Lifecycle state machine, durable idempotency, crash recovery, and disaster recovery runbook.
 
