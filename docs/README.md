@@ -34,4 +34,5 @@ Welcome to the Actentra documentation. Actentra is a lightweight, local-first de
 
 - **[Testing Guide](guides/testing.md)** — Fast suite, full suite, security test suite, static analysis, and runnable examples.
 - **[Troubleshooting Guide](guides/troubleshooting.md)** — Installation, authentication, authorization, postcondition, unknown-outcome, and recovery diagnostics.
+- **[Post-Release Maintenance Guide](development/maintenance.md)** — Issue triage, regression workflow, versioning, and release process.
 - **[Contributing & Governance](../CONTRIBUTING.md)** — Development setup, quality checks, coding guidelines, versioning/release process, and security reporting ([SECURITY.md](../SECURITY.md)).

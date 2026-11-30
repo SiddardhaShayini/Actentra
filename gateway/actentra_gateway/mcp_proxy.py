@@ -8,7 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 from actentra.boundary import ActionBlockedError, Boundary
 from actentra_core.canonicalize import hash_canonical
@@ -223,7 +223,10 @@ class MCPStdioProxy:
 
         provenance: list[ProvenanceItem] = []
         if self._taint_on_untrusted_tool and raw_name not in self._pinned_tool_hashes:
-            provenance.append(ProvenanceItem(source=f"mcp:{raw_name}", trust="unknown"))
+            trust_level: Literal["untrusted", "unknown"] = (
+                "untrusted" if self._pinned_tool_hashes else "unknown"
+            )
+            provenance.append(ProvenanceItem(source=f"mcp:{raw_name}", trust=trust_level))
 
         # Extract metadata if provided (standard MCP _meta envelope)
         meta_dict: dict[str, Any] = {}
@@ -268,6 +271,18 @@ class MCPStdioProxy:
             }
 
 
+def _read_bounded_line(stream: IO[str], max_bytes: int = _MAX_LINE_BYTES) -> str:
+    """Read one line up to ``max_bytes`` UTF-8 bytes without unbounded buffering."""
+    chunk = stream.readline(max_bytes + 1)
+    if not chunk:
+        return ""
+    if len(chunk.encode("utf-8")) > max_bytes or (
+        not chunk.endswith("\n") and len(chunk) >= max_bytes + 1
+    ):
+        raise MCPProxyError("JSON-RPC message exceeds 2 MiB limit")
+    return chunk
+
+
 def serve_stdio(
     *,
     boundary: Boundary,
@@ -305,11 +320,9 @@ def serve_stdio(
         proc.stdin.flush()  # type: ignore[union-attr]
         if msg.get("id") is None:
             return {}
-        resp_line = proc.stdout.readline()  # type: ignore[union-attr]
+        resp_line = _read_bounded_line(proc.stdout, _MAX_LINE_BYTES)  # type: ignore[arg-type]
         if not resp_line:
             raise MCPProxyError("Downstream MCP server closed stdout unexpectedly")
-        if len(resp_line.encode("utf-8")) > _MAX_LINE_BYTES:
-            raise MCPProxyError("Incoming JSON-RPC response exceeds 2 MiB limit")
         loaded = json.loads(resp_line)
         if not isinstance(loaded, dict):
             raise MCPProxyError("Downstream MCP response must be a JSON object")
@@ -323,11 +336,10 @@ def serve_stdio(
         session_id=session_id,
     )
     try:
-        for raw_line in in_stream:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            if len(stripped.encode("utf-8")) > _MAX_LINE_BYTES:
+        while True:
+            try:
+                raw_line = _read_bounded_line(in_stream, _MAX_LINE_BYTES)
+            except MCPProxyError:
                 err_resp = {
                     "jsonrpc": "2.0",
                     "id": None,
@@ -335,6 +347,11 @@ def serve_stdio(
                 }
                 out_stream.write(json.dumps(err_resp) + "\n")
                 out_stream.flush()
+                break
+            if not raw_line:
+                break
+            stripped = raw_line.strip()
+            if not stripped:
                 continue
             try:
                 msg = json.loads(stripped)
