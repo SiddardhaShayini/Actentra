@@ -113,7 +113,9 @@ class PolicyPack:
 def _reject_unknown_keys(mapping: dict[str, Any], allowed: frozenset[str], context: str) -> None:
     unknown = set(mapping.keys()) - allowed
     if unknown:
-        raise PolicyValidationError(f"Unknown keys in {context}: {sorted(unknown)}")
+        raise PolicyValidationError(
+            f"Unknown keys in {context}: {sorted(unknown)}. Allowed keys: {sorted(allowed)}"
+        )
 
 
 def parse_policy_dict(raw: Any) -> PolicyPack:
@@ -226,8 +228,24 @@ def parse_policy_dict(raw: Any) -> PolicyPack:
             raise PolicyValidationError(f"rules[{idx}].constraints must be a mapping")
 
         resource_pat = match_raw.get("resource")
-        if resource_pat is not None and not isinstance(resource_pat, str):
-            raise PolicyValidationError(f"rules[{idx}].match.resource must be a string")
+        if resource_pat is not None:
+            if not isinstance(resource_pat, str) or not resource_pat.strip():
+                raise PolicyValidationError(
+                    f"rules[{idx}].match.resource must be a non-empty string"
+                )
+            stripped_res = resource_pat.strip()
+            if stripped_res.lower().startswith("path:"):
+                raw_path_part = stripped_res[5:].strip().replace("\\", "/")
+                if not raw_path_part:
+                    raise PolicyValidationError(
+                        f"rules[{idx}].match.resource has an empty 'path:' pattern. "
+                        "Use e.g. 'path:/abs/workspace/**'."
+                    )
+                if ".." in raw_path_part.split("/"):
+                    raise PolicyValidationError(
+                        f"rules[{idx}].match.resource contains '..' traversal segment: "
+                        f"{stripped_res!r}"
+                    )
 
         rule_match = RuleMatch(
             tool=str(match_raw["tool"]).strip() if "tool" in match_raw else None,
@@ -249,7 +267,10 @@ def parse_policy_dict(raw: Any) -> PolicyPack:
         )
 
     budgets_raw = raw.get("budgets")
-    budgets = SessionBudgetConfig.from_dict(budgets_raw) if budgets_raw else None
+    try:
+        budgets = SessionBudgetConfig.from_dict(budgets_raw) if budgets_raw is not None else None
+    except ValueError as exc:
+        raise PolicyValidationError(str(exc)) from exc
 
     policy_hash = hash_canonical(raw)
     return PolicyPack(

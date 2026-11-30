@@ -48,6 +48,7 @@ from actentra_core.coordination import (
     ResourceConflictError,
     build_lease,
 )
+from actentra_core.diagnostics import classify_decision_block
 from actentra_core.envelope import EnvelopeError, ProvenanceItem, build_envelope
 from actentra_core.handoffs import (
     HandoffError,
@@ -277,19 +278,55 @@ def init(
 @policy_app.command("check")
 def policy_check(
     policy_path: Annotated[Path, typer.Argument(help="Path to YAML policy file.")],
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Output structured validation diagnostic as JSON.")
+    ] = False,
 ) -> None:
     """Validate a policy YAML file and print its version hash and rule count."""
     try:
         pack = load_policy_file(policy_path)
     except PolicyValidationError as exc:
-        typer.echo(f"INVALID policy ({policy_path}): {exc}", err=True)
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error_code": "ACTENTRA_POLICY_INVALID",
+                        "category": "policy_validation",
+                        "policy_path": str(policy_path),
+                        "error": str(exc),
+                        "next_step": "Fix the YAML policy and re-run `actentra policy check`.",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            typer.echo(f"INVALID policy ({policy_path}): {exc}", err=True)
         raise typer.Exit(code=1) from exc
+
+    warnings = lint_policy(pack)
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "ok": True,
+                    "policy_id": pack.policy_id,
+                    "mode": pack.mode,
+                    "version": pack.policy_version,
+                    "rules": len(pack.rules),
+                    "limits": len(pack.limits),
+                    "warnings": warnings,
+                },
+                indent=2,
+            )
+        )
+        return
 
     typer.echo(
         f"OK policy={pack.policy_id} mode={pack.mode} "
         f"version={pack.policy_version} rules={len(pack.rules)} limits={len(pack.limits)}"
     )
-    for warning in lint_policy(pack):
+    for warning in warnings:
         typer.echo(f"WARN: {warning}")
 
 
@@ -366,6 +403,11 @@ def verify_log_cmd(
         typer.echo(f"VERIFICATION FAILED ({result.total_records} records):", err=True)
         for err in result.errors:
             typer.echo(f"  - {err}", err=True)
+        typer.echo(
+            "Next: Restore from a verified backup or cross-check external checkpoints "
+            "with `actentra checkpoint verify-trail`.",
+            err=True,
+        )
         raise typer.Exit(code=1)
     env_note = " (including action envelopes)" if verify_envelopes else ""
     typer.echo(f"OK verified {result.total_records} record(s){env_note}; head={result.last_hash}")
@@ -481,43 +523,117 @@ def dry_run_cmd(
     session_id: Annotated[
         str, typer.Option("--session", help="Session ID for evaluation.")
     ] = "dry-run-session",
+    as_json: Annotated[
+        bool, typer.Option("--json", help="Output dry-run decision and diagnostic as JSON.")
+    ] = False,
 ) -> None:
     """Simulate and predict an action's policy verdict without executing it."""
     try:
         pack = load_policy_file(policy_path)
     except PolicyValidationError as exc:
-        typer.echo(f"INVALID policy: {exc}", err=True)
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error_code": "ACTENTRA_POLICY_INVALID",
+                        "category": "policy_validation",
+                        "error": str(exc),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            typer.echo(f"INVALID policy: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    params = json.loads(params_json) if params_json else {}
+    try:
+        params = json.loads(params_json) if params_json else {}
+    except json.JSONDecodeError as exc:
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error_code": "ACTENTRA_INVALID_PARAMS_JSON",
+                        "category": "canonicalization",
+                        "error": f"Invalid --params JSON: {exc}",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            typer.echo(f"INVALID --params JSON: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
     trust_val: Literal["trusted", "untrusted", "unknown"] = (
         "untrusted" if taint and taint.strip().lower() == "untrusted" else "trusted"
     )
     prov = [ProvenanceItem(source="cli", trust=trust_val)] if taint else []
 
-    with tempfile.TemporaryDirectory(prefix="actentra-dryrun-") as tmpdir:
-        temp_db = Path(tmpdir) / "dryrun.db"
-        boundary = Boundary(
-            policy=pack,
-            receipt_store=ReceiptStore(temp_db),
-            session_id=session_id,
-        )
-        dec = boundary.dry_run(
-            tool=tool,
-            verb=verb,
-            resource=resource,
-            params=params,
-            provenance=prov,
-            record_receipt=False,
-        )
+    try:
+        with tempfile.TemporaryDirectory(prefix="actentra-dryrun-") as tmpdir:
+            temp_db = Path(tmpdir) / "dryrun.db"
+            boundary = Boundary(
+                policy=pack,
+                receipt_store=ReceiptStore(temp_db),
+                session_id=session_id,
+            )
+            dec = boundary.dry_run(
+                tool=tool,
+                verb=verb,
+                resource=resource,
+                params=params,
+                provenance=prov,
+                record_receipt=False,
+            )
+    except (EnvelopeError, ValueError) as exc:
+        if as_json:
+            typer.echo(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error_code": "ACTENTRA_INVALID_ACTION",
+                        "category": "canonicalization",
+                        "error": str(exc),
+                        "next_step": "Generate canonical path resources with `path_resource(...)`.",
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            typer.echo(f"INVALID action/resource: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
-    typer.echo(f"=== Actentra Dry-Run Simulation: {tool} ({verb}) ===")
-    typer.echo(f"Predicted Verdict : {dec.verdict.value.upper()}")
-    typer.echo(f"Matched Rule      : {dec.rule_id}")
-    typer.echo(f"Reason            : {dec.reason}")
-    typer.echo(f"Risk Tags         : {dec.risk_tags or 'None'}")
-    if dec.constraints:
-        typer.echo(f"Constraints       : {dec.constraints}")
+    diag = None if dec.verdict.permits_execution else classify_decision_block(dec).to_dict()
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "tool": tool,
+                    "verb": verb,
+                    "resource": resource,
+                    "verdict": dec.verdict.value,
+                    "rule_id": dec.rule_id,
+                    "reason": dec.reason,
+                    "risk_tags": list(dec.risk_tags),
+                    "constraints": dec.constraints,
+                    "diagnostic": diag,
+                },
+                indent=2,
+            )
+        )
+    else:
+        typer.echo(f"=== Actentra Dry-Run Simulation: {tool} ({verb}) ===")
+        typer.echo(f"Predicted Verdict : {dec.verdict.value.upper()}")
+        typer.echo(f"Matched Rule      : {dec.rule_id}")
+        typer.echo(f"Reason            : {dec.reason}")
+        typer.echo(f"Risk Tags         : {dec.risk_tags or 'None'}")
+        if dec.constraints:
+            typer.echo(f"Constraints       : {dec.constraints}")
+        if diag is not None:
+            typer.echo(f"Error Code        : {diag['error_code']}")
+            typer.echo(f"Next              : {diag['next_step']}")
     if not dec.verdict.permits_execution:
         raise typer.Exit(code=2 if dec.verdict == Verdict.ASK else 1)
 

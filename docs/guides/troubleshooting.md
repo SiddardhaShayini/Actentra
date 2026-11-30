@@ -41,9 +41,17 @@ uv run python -c "from actentra import Boundary; print(Boundary)"
 
 ---
 
-## 3. Authorization Denials (`ActionBlockedError`)
+## 3. Authorization Denials (`ActionBlockedError`) & Structured Diagnostics
 
-`ActionBlockedError` is raised when policy evaluates to `DENY`, `HOLD`, or an unapproved `ASK`.
+`ActionBlockedError` is raised when policy evaluates to `DENY`, `HOLD`, or an unapproved `ASK`. Every `ActionBlockedError` and `PostconditionFailedError` exposes `.error_code` and `.to_diagnostic()` (`error_code`, `category`, `component`, `summary`, `why`, `next_step`) so you can distinguish policy decisions from infrastructure/executor failures.
+
+Common error codes:
+- `ACTENTRA_APPROVAL_REQUIRED`: `ASK` rule matched with no `approval_callback` or pre-granted approval; call `boundary.grant_approval(canonical_hash=...)`, pass `cli_approval_prompt`, or run `actentra approvals resolve`.
+- `ACTENTRA_POLICY_DEFAULT_DENY`: No rule matched `(tool, verb, resource)` (`rule_id="default"`). Check `path_resource(...)` and test with `actentra dry-run -p <policy> -t <tool> -r <resource> --json`.
+- `ACTENTRA_POLICY_DENIED` / `ACTENTRA_POLICY_HOLD`: Explicit `DENY` or `HOLD` rule matched.
+- `ACTENTRA_RATE_LIMIT_EXCEEDED` / `ACTENTRA_BUDGET_EXCEEDED`: Session/principal rate limit or cumulative budget reached.
+- `ACTENTRA_MCP_TOOL_POISONED`: Downstream MCP server changed a tool definition after `tools/list` pinning.
+- `ACTENTRA_POSTCONDITION_REFUTED` / `ACTENTRA_POSTCONDITION_UNKNOWN`: Target state did not match or verifier was unavailable (reconcile via `boundary.reconcile_outcome(...)`).
 
 - **Default deny (`rule_id="default-deny"`):** No rule matched `(tool, verb, resource)`. Check that `resource` uses canonical `path:...` formatting via `path_resource(path, workspace_root=workspace)` and matches your YAML glob (generated for your current directory via `actentra init --workspace .`). See [Policy Reference](../reference/policy-reference.md).
 - **Session or principal taint (`untrusted-provenance` / `block-untrusted-egress`):**

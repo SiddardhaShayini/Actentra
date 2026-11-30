@@ -33,6 +33,12 @@ from actentra_core.coordination import (
     build_lease,
     utc_iso,
 )
+from actentra_core.diagnostics import (
+    DiagnosticCategory,
+    DiagnosticInfo,
+    classify_decision_block,
+    classify_postcondition_failure,
+)
 from actentra_core.envelope import (
     ActionEnvelope,
     EnvelopeError,
@@ -68,6 +74,30 @@ ApprovalCallback = Callable[[ActionEnvelope, Decision], bool]
 class ActentraError(RuntimeError):
     """Base error raised by the Actentra SDK."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "ACTENTRA_ERROR",
+        diagnostic: DiagnosticInfo | None = None,
+    ) -> None:
+        self.error_code = error_code
+        self.diagnostic = diagnostic
+        super().__init__(message)
+
+    def to_diagnostic(self) -> dict[str, Any]:
+        """Return a structured, secret-safe diagnostic dictionary for this error."""
+        if self.diagnostic is not None:
+            return self.diagnostic.to_dict()
+        return {
+            "error_code": self.error_code,
+            "category": DiagnosticCategory.INFRASTRUCTURE.value,
+            "component": "Boundary",
+            "summary": str(self),
+            "why": str(self),
+            "next_step": "Inspect the error message and check Actentra configuration.",
+        }
+
 
 class ActionBlockedError(ActentraError):
     """Raised when an action is blocked by policy (DENY, HOLD, or unapproved ASK)."""
@@ -75,9 +105,12 @@ class ActionBlockedError(ActentraError):
     def __init__(self, decision: Decision, crossing_id: str) -> None:
         self.decision = decision
         self.crossing_id = crossing_id
+        diag = classify_decision_block(decision)
         super().__init__(
             f"[{decision.verdict.value.upper()}] rule={decision.rule_id} "
-            f"crossing={crossing_id}: {decision.reason}"
+            f"crossing={crossing_id}: {decision.reason} Next: {diag.next_step}",
+            error_code=diag.error_code,
+            diagnostic=diag,
         )
 
 
@@ -89,10 +122,19 @@ class PostconditionFailedError(ActentraError):
         observation: ObservationRecord | None,
         outcome_status: str,
         message: str,
+        *,
+        crossing_id: str | None = None,
     ) -> None:
         self.observation = observation
         self.outcome_status = outcome_status
-        super().__init__(message)
+        self.crossing_id = crossing_id
+        obs_status = observation.status if observation is not None else None
+        diag = classify_postcondition_failure(outcome_status, obs_status, message)
+        super().__init__(
+            f"{message} Next: {diag.next_step}",
+            error_code=diag.error_code,
+            diagnostic=diag,
+        )
 
 
 class ApprovalGrant:

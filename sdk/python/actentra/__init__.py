@@ -37,6 +37,7 @@ from actentra.secrets import (
     dpapi_unprotect,
 )
 from actentra_core.canonicalize import CanonicalizationError
+from actentra_core.diagnostics import DiagnosticCategory, DiagnosticInfo
 from actentra_core.envelope import ProvenanceItem
 from actentra_core.policy import (
     PolicyPack,
@@ -68,6 +69,8 @@ __all__ = [
     "CanonicalizationError",
     "CrossingReceipt",
     "Decision",
+    "DiagnosticCategory",
+    "DiagnosticInfo",
     "ExecutionResult",
     "ExecutorError",
     "FunctionCallAdapter",
