@@ -44,9 +44,22 @@
         "required": ["id", "scope", "max_actions_per_minute"],
         "properties": {
           "id": { "type": "string", "minLength": 1, "maxLength": 128 },
-          "scope": { "type": "string", "enum": ["session", "global"] },
+          "scope": { "type": "string", "enum": ["session", "principal", "global"] },
           "max_actions_per_minute": { "type": "integer", "minimum": 1, "maximum": 100000 }
         }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_actions": { "type": "integer", "minimum": 1 },
+        "max_external_calls": { "type": "integer", "minimum": 1 },
+        "max_write_bytes": { "type": "integer", "minimum": 1 },
+        "principal_max_actions": { "type": "integer", "minimum": 1 },
+        "principal_max_external_calls": { "type": "integer", "minimum": 1 },
+        "principal_max_write_bytes": { "type": "integer", "minimum": 1 },
+        "on_exceeded": { "type": "string", "enum": ["deny", "hold", "ask"] }
       }
     },
     "rules": {

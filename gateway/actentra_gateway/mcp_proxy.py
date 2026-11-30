@@ -217,6 +217,7 @@ class MCPStdioProxy:
                 "result": {
                     "content": [{"type": "text", "text": f"Actentra blocked action: {err}"}],
                     "isError": True,
+                    "_meta": {"actentra_diagnostic": err.to_diagnostic()},
                 },
             }
 
@@ -253,6 +254,7 @@ class MCPStdioProxy:
                 "result": {
                     "content": [{"type": "text", "text": f"Actentra blocked action: {exc}"}],
                     "isError": True,
+                    "_meta": {"actentra_diagnostic": exc.to_diagnostic()},
                 },
             }
         except Exception as exc:

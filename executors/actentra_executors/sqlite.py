@@ -285,7 +285,10 @@ class ScopedSQLiteExecutor:
     def execute(self, envelope: ActionEnvelope, decision: Decision) -> dict[str, Any]:
         """Execute an authorized, parameterized single SQL statement."""
         if envelope.action.tool != "sql.execute":
-            raise ExecutorError(f"Unsupported tool for SQLite executor: {envelope.action.tool!r}")
+            raise ExecutorError(
+                f"Unsupported tool for SQLite executor: {envelope.action.tool!r}. "
+                "Supported tool: sql.execute."
+            )
 
         expected_prefix = self.resource_id
         res = envelope.action.resource

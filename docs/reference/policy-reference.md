@@ -40,6 +40,13 @@ limits:
     scope: session # session | principal | global
     max_actions_per_minute: 60
 
+budgets:
+  max_actions: 200
+  max_external_calls: 20
+  max_write_bytes: 10485760
+  principal_max_actions: 500
+  on_exceeded: ask # deny | hold | ask
+
 rules:
   - id: allow-workspace-reads
     match:

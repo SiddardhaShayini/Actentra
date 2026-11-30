@@ -19,6 +19,29 @@ from actentra_core.verdict import Decision, Verdict
 _DEFAULT_MAX_TRACKED_SESSIONS = 500
 
 
+_BUDGET_KEYS = frozenset(
+    {
+        "max_actions",
+        "max_external_calls",
+        "max_write_bytes",
+        "principal_max_actions",
+        "principal_max_external_calls",
+        "principal_max_write_bytes",
+        "on_exceeded",
+    }
+)
+_VALID_BUDGET_VERDICTS = frozenset({Verdict.DENY, Verdict.HOLD, Verdict.ASK})
+
+
+def _parse_positive_int(data: dict[str, Any], key: str) -> int | None:
+    val = data.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, int) or isinstance(val, bool) or val < 1:
+        raise ValueError(f"budgets.{key} must be a positive integer (>= 1), got {val!r}")
+    return val
+
+
 @dataclass(frozen=True, slots=True)
 class SessionBudgetConfig:
     """Configurable cumulative limits per session and per principal."""
@@ -33,27 +56,38 @@ class SessionBudgetConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> SessionBudgetConfig | None:
-        if not data or not isinstance(data, dict):
+        if data is None:
             return None
-        max_act = data.get("max_actions")
-        max_ext = data.get("max_external_calls")
-        max_wr = data.get("max_write_bytes")
-        p_max_act = data.get("principal_max_actions")
-        p_max_ext = data.get("principal_max_external_calls")
-        p_max_wr = data.get("principal_max_write_bytes")
+        if not isinstance(data, dict):
+            raise ValueError("budgets must be a mapping")
+        if not data:
+            return None
+        unknown = set(data.keys()) - _BUDGET_KEYS
+        if unknown:
+            raise ValueError(
+                f"Unknown keys in budgets: {sorted(unknown)}. "
+                f"Allowed keys: {sorted(_BUDGET_KEYS)}"
+            )
         raw_exc = str(data.get("on_exceeded", "ask")).lower().strip()
         try:
             verdict = Verdict(raw_exc)
-        except ValueError:
-            verdict = Verdict.ASK
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid budgets.on_exceeded: {raw_exc!r}. "
+                "Expected 'deny', 'hold', or 'ask'."
+            ) from exc
+        if verdict not in _VALID_BUDGET_VERDICTS:
+            raise ValueError(
+                f"budgets.on_exceeded must be 'deny', 'hold', or 'ask', got {raw_exc!r}"
+            )
 
         return cls(
-            max_actions=int(max_act) if max_act is not None else None,
-            max_external_calls=int(max_ext) if max_ext is not None else None,
-            max_write_bytes=int(max_wr) if max_wr is not None else None,
-            principal_max_actions=int(p_max_act) if p_max_act is not None else None,
-            principal_max_external_calls=int(p_max_ext) if p_max_ext is not None else None,
-            principal_max_write_bytes=int(p_max_wr) if p_max_wr is not None else None,
+            max_actions=_parse_positive_int(data, "max_actions"),
+            max_external_calls=_parse_positive_int(data, "max_external_calls"),
+            max_write_bytes=_parse_positive_int(data, "max_write_bytes"),
+            principal_max_actions=_parse_positive_int(data, "principal_max_actions"),
+            principal_max_external_calls=_parse_positive_int(data, "principal_max_external_calls"),
+            principal_max_write_bytes=_parse_positive_int(data, "principal_max_write_bytes"),
             on_exceeded=verdict,
         )
 
