@@ -30,11 +30,35 @@ jobs:
           uv run pytest tests/unit/test_release_packaging.py -o addopts= -v
       - name: Build wheel and sdist
         run: uv build --clear
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
       - name: Upload built distributions
         uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/*
+
+  github-release:
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create GitHub Release with verified artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'a') || contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
 
   publish:
     needs: verify-and-build
@@ -48,3 +72,5 @@ jobs:
           path: dist
       - name: Publish package to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

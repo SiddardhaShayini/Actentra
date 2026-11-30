@@ -1723,6 +1723,11 @@ def resolve_http_caller_context(
                     )
                 if enforce_strict_shared_token:
                     fixed_pid = "shared-gateway-operator"
+                    if claimed_delegation:
+                        raise IdentitySecurityError(
+                            "Shared bearer token cannot assert caller-supplied delegation "
+                            f"'{claimed_delegation}' in remote/strict mode"
+                        )
                     if client_identity and client_identity.lower() != fixed_pid:
                         raise IdentitySecurityError(
                             "Shared bearer token cannot impersonate distinct principal "

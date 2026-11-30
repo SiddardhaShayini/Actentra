@@ -239,6 +239,15 @@ def path_resource(path: str | Path, *, workspace_root: str | Path | None = None)
         ):
             base = canonicalize_windows_path(str(Path.cwd()), resolve_fs=True)
     canon = canonicalize_windows_path(raw, base_dir=base, resolve_fs=True)
+    if os.name == "nt":
+        rel_check = canon[len(base) :] if base and canon.startswith(base) else canon
+        for seg in rel_check.split("/"):
+            if seg and "~" in seg:
+                stem_part = seg.split(".", 1)[0]
+                if "~" in stem_part and stem_part.rsplit("~", 1)[1].isdigit():
+                    raise CanonicalizationError(
+                        f"Unresolved Windows 8.3 short name is not permitted: {seg!r}"
+                    )
     return f"path:{canon}"
 
 
