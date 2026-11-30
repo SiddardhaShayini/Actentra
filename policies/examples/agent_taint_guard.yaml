@@ -1,0 +1,42 @@
+version: 1
+policy_id: agent-taint-guard-v1
+mode: enforce
+
+defaults:
+  verdict: deny
+  reason: "Denied by default policy"
+
+limits:
+  - id: session-rate
+    scope: session
+    max_actions_per_minute: 60
+
+rules:
+  - id: deny-privilege-escalation
+    match:
+      risk_any: [privilege-escalation]
+    verdict: deny
+    reason: "Privilege-escalating or sensitive-path actions are blocked"
+
+  - id: deny-untrusted-egress
+    match:
+      tool: "http.*"
+      taint: untrusted
+      risk_any: [external-egress]
+    verdict: deny
+    reason: "Untrusted session provenance cannot trigger outbound network calls"
+
+  - id: ask-destructive-actions
+    match:
+      risk_any: [destructive, irreversible]
+    verdict: ask
+    reason: "Destructive or irreversible actions require human approval"
+
+  - id: allow-trusted-api-get
+    match:
+      tool: http.get
+      verb: network
+      resource: "https://api.example.com/**"
+      taint: trusted
+    verdict: allow
+    reason: "Allow trusted read-only GET requests to api.example.com"

@@ -1,0 +1,28 @@
+version: 1
+policy_id: sqlite-readonly-v1
+mode: enforce
+
+defaults:
+  verdict: deny
+  reason: "Denied by default policy"
+
+limits:
+  - id: session-rate
+    scope: session
+    max_actions_per_minute: 60
+
+rules:
+  - id: deny-destructive-sql
+    match:
+      tool: "sql.*"
+      risk_any: [destructive, irreversible]
+    verdict: deny
+    reason: "Destructive SQL statements are blocked"
+
+  - id: allow-sqlite-read
+    match:
+      tool: sql.execute
+      verb: read
+      resource: "sqlite:///**"
+    verdict: allow
+    reason: "Allow read-only SQLite queries"

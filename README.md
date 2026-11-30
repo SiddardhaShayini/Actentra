@@ -8,7 +8,7 @@
 
 **Actentra** (`pip install actentra`, pre-1.0 alpha; initial PyPI release `0.1.0a0`, current candidate `0.1.0a1`) is a lightweight, local-first deterministic execution boundary for AI agents. It sits between any model or agent framework and real-world tools—canonicalizing each tool call, evaluating deterministic YAML policies and risk tags, binding human approvals to an exact action hash, verifying postconditions, and writing tamper-evident hash-chained receipts.
 
-> **Documentation:** **[Documentation Index](docs/README.md)** · **[Quickstart](docs/guides/quickstart.md)** · **[AI-Agent Integration](docs/guides/ai-agent-integration.md)** · **[API Reference](docs/reference/api-reference.md)** · **[Formal Security Model](ACTENTRA_SECURITY_MODEL.md)** · **[Release Readiness Report](ACTENTRA_RELEASE_READINESS_REPORT.md)**
+> **Documentation:** **[Documentation Index](docs/README.md)** · **[Quickstart](docs/guides/quickstart.md)** · **[Policy Reference](docs/reference/policy-reference.md)** · **[CLI Reference](docs/reference/cli-reference.md)** · **[AI-Agent Integration](docs/guides/ai-agent-integration.md)** · **[MCP Integration](docs/guides/mcp-integration.md)** · **[Examples](examples/README.md)** · **[API Reference](docs/reference/api-reference.md)** · **[Formal Security Model](ACTENTRA_SECURITY_MODEL.md)**
 
 ---
 

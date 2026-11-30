@@ -55,9 +55,13 @@ actentra docs show quickstart
 
 ---
 
-## 2. Complete Local Python Workflow (Authorized + Blocked + Verified + Receipt)
+## 2. Complete Local Python Workflow (ALLOW, DENY, ASK, Verification & Receipt)
 
-The example below creates a local `Boundary`, configures a YAML policy, registers `LocalFSExecutor` and `WorkspaceFileVerifier` (via `workspace_root`), performs an authorized postcondition-verified write, blocks an unauthorized `.env` read, and inspects the hash-chained SQLite receipts:
+The example below walks through the full first-use workflow using only Actentra's public SDK (`actentra`):
+1. Define a fail-closed YAML policy with `ALLOW`, `DENY`, and `ASK` rules.
+2. Create a `Boundary` with `workspace_root` (automatically registering `LocalFSExecutor` and `WorkspaceFileVerifier`).
+3. Observe `ALLOW` (reading a workspace file), `DENY` (blocking `.env`), and `ASK` (blocked without approval, then executed & digest-verified after `grant_approval`).
+4. Inspect the resulting receipt and verify the SQLite SHA-256 hash chain.
 
 ```python
 from pathlib import Path
@@ -65,6 +69,8 @@ from actentra import ActionBlockedError, Boundary, path_resource
 
 workspace = Path("./workspace").resolve()
 workspace.mkdir(exist_ok=True)
+(workspace / "hello.txt").write_text("Readable workspace file.\n", encoding="utf-8")
+(workspace / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
 ws = path_resource(workspace).removeprefix("path:")
 
 POLICY_YAML = f"""
@@ -105,21 +111,17 @@ boundary = Boundary.from_yaml(
     policy_yaml=POLICY_YAML,
     receipts_db="receipts.db",
     workspace_root=workspace,
-    approval_callback=lambda env, dec: True,  # or `cli_approval_prompt` for interactive CLI
 )
 
-# 2. Perform an authorized action with strict digest postcondition verification
-res = boundary.run(
-    tool="fs.write",
-    verb="write",
-    resource=path_resource("notes.txt", workspace_root=workspace),
-    params={"content": "Hello from Actentra!\n", "create_parents": True},
-    verify_postcondition=True,
-    raise_on_postcondition_failure=True,
+# 2. ALLOW: workspace read executes immediately
+read_res = boundary.run(
+    tool="fs.read",
+    verb="read",
+    resource=path_resource("hello.txt", workspace_root=workspace),
 )
-print("Authorized:", res.crossing_id, res.verdict.value, res.status, res.evidence_status, res.verified)
+print("ALLOW:", read_res.verdict.value, read_res.allowed, repr(read_res.result))
 
-# 3. Attempt an unauthorized action (.env read) — fails closed with ActionBlockedError
+# 3. DENY: sensitive .env read fails closed with ActionBlockedError
 try:
     boundary.run(
         tool="fs.read",
@@ -127,12 +129,38 @@ try:
         resource=path_resource(".env", workspace_root=workspace),
     )
 except ActionBlockedError as exc:
-    print("Blocked:", exc.decision.verdict.value, exc.decision.rule_id)
+    print("DENY :", exc.decision.verdict.value, exc.decision.rule_id)
 
-# 4. Inspect durable receipt & verify SQLite SHA-256 hash chain
+# 4. ASK: unapproved write is held/blocked; once approved by canonical_hash, it executes & verifies
+write_target = path_resource("notes.txt", workspace_root=workspace)
+write_params = {"content": "Hello from Actentra!\n", "create_parents": True}
+
+held = boundary.run(
+    tool="fs.write",
+    verb="write",
+    resource=write_target,
+    params=write_params,
+    raise_on_blocked=False,
+)
+print("ASK (held):", held.verdict.value, "allowed=", held.allowed)
+
+boundary.grant_approval(canonical_hash=held.canonical_hash)
+res = boundary.run(
+    tool="fs.write",
+    verb="write",
+    resource=write_target,
+    params=write_params,
+    verify_postcondition=True,
+    raise_on_postcondition_failure=True,
+)
+print("ASK (approved):", res.verdict.value, res.status, res.evidence_status, res.verified)
+
+# 5. Inspect durable receipt & verify SQLite SHA-256 hash chain
 receipt = boundary.inspect_crossing(res.crossing_id)
 print("Lifecycle:", receipt.lifecycle_state, "Chain OK:", boundary.verify_receipts().ok)
 ```
+
+For interactive terminal prompts on `ASK` rules, pass `approval_callback=cli_approval_prompt` to `Boundary.from_yaml(...)`.
 
 You can also register additional built-in executors on any `Boundary`:
 - `boundary.register_fs(workspace_root)` — `fs.list`, `fs.read`, `fs.write`, `fs.delete` + `WorkspaceFileVerifier`

@@ -45,7 +45,7 @@ uv run python -c "from actentra import Boundary; print(Boundary)"
 
 `ActionBlockedError` is raised when policy evaluates to `DENY`, `HOLD`, or an unapproved `ASK`.
 
-- **Default deny (`rule_id="default-deny"`):** No rule matched `(tool, verb, resource)`. Check that `resource` uses canonical `path:...` formatting via `path_resource(path, workspace_root=workspace)` and matches your YAML glob (e.g., `path:C:/work/**`).
+- **Default deny (`rule_id="default-deny"`):** No rule matched `(tool, verb, resource)`. Check that `resource` uses canonical `path:...` formatting via `path_resource(path, workspace_root=workspace)` and matches your YAML glob (generated for your current directory via `actentra init --workspace .`). See [Policy Reference](../reference/policy-reference.md).
 - **Session or principal taint (`untrusted-provenance` / `block-untrusted-egress`):**
   - Cause: A prior action ingested `ProvenanceItem(..., trust="untrusted")`, tainting the session and principal in SQLite `principal_taints`. Creating a new session inherits principal taint.
   - Fix: Only an authorized operator (`ctx.is_trusted_operator`) can clear principal taint; untrusted sessions cannot perform restricted egress.
