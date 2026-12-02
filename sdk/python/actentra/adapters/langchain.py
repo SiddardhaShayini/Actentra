@@ -115,6 +115,7 @@ class LangChainToolWrapper:
             user_goal=self._user_goal,
             caller_context=effective_ctx,
             idempotency_key=idempotency_key,
+            raise_on_postcondition_failure=True,
         )
 
     def run(self, *args: Any, **kwargs: Any) -> Any:

@@ -136,6 +136,24 @@ class PostconditionFailedError(ActentraError):
             diagnostic=diag,
         )
 
+    def to_outcome_summary(self) -> dict[str, Any]:
+        """Return a secret-safe summary of the postcondition verification outcome."""
+        obs = self.observation
+        verification_status = obs.status if obs is not None else "unknown"
+        execution_attempted = obs is not None or self.outcome_status == "unknown"
+        if self.outcome_status == "failure" and verification_status == "refuted":
+            failure_reason = "postcondition_refuted"
+        elif self.outcome_status == "failure":
+            failure_reason = "postcondition_failed"
+        else:
+            failure_reason = f"postcondition_{verification_status}"
+        return {
+            "outcome_status": self.outcome_status,
+            "verification_status": verification_status,
+            "failure_reason": failure_reason,
+            "execution_attempted": execution_attempted,
+        }
+
 
 class ApprovalGrant:
     """One-session, hash-bound, expiring human approval (Invariant I4)."""

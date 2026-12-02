@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import IO, Any, Literal
 
-from actentra.boundary import ActionBlockedError, Boundary
+from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
 from actentra_core.canonicalize import hash_canonical
 from actentra_core.envelope import EnvelopeError, ProvenanceItem, build_envelope
 from actentra_core.identity import CallerContext
@@ -248,6 +248,7 @@ class MCPStdioProxy:
                 idempotency_key=idemp_key,
                 caller_context=self._caller_context,
                 fn=lambda _env, _dec: self._forward(msg),
+                raise_on_postcondition_failure=True,
             )
             return dict(response) if isinstance(response, dict) else response
         except ActionBlockedError as exc:
@@ -258,6 +259,20 @@ class MCPStdioProxy:
                     "content": [{"type": "text", "text": f"Actentra blocked action: {exc}"}],
                     "isError": True,
                     "_meta": {"actentra_diagnostic": exc.to_diagnostic()},
+                },
+            }
+        except PostconditionFailedError as exc:
+            msg_text = f"Actentra postcondition verification {exc.outcome_status}: {exc}"
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": msg_text}],
+                    "isError": True,
+                    "_meta": {
+                        "actentra_diagnostic": exc.to_diagnostic(),
+                        "actentra_outcome": exc.to_outcome_summary(),
+                    },
                 },
             }
         except Exception as exc:
