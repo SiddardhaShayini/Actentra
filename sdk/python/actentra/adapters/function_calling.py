@@ -8,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from actentra.boundary import ActionBlockedError, Boundary
+from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
 from actentra_core.canonicalize import canonicalize_json
 from actentra_core.envelope import ProvenanceItem
 from actentra_core.identity import CallerContext
@@ -157,6 +157,7 @@ class FunctionCallAdapter:
                 user_goal=user_goal,
                 caller_context=effective_ctx,
                 idempotency_key=idempotency_key,
+                raise_on_postcondition_failure=True,
             )
             content_str = (
                 canonicalize_json(result) if isinstance(result, (dict, list)) else str(result)
@@ -171,6 +172,14 @@ class FunctionCallAdapter:
             if self._raise_on_blocked:
                 raise
             return self._error_response(call_id, f"Blocked by Actentra policy: {exc}")
+        except PostconditionFailedError as exc:
+            if self._raise_on_blocked:
+                raise
+            return self._error_response(
+                call_id,
+                f"Postcondition verification {exc.outcome_status}: {exc}",
+                details=exc.to_outcome_summary(),
+            )
         except Exception as exc:
             if self._raise_on_blocked:
                 raise
@@ -186,10 +195,19 @@ class FunctionCallAdapter:
         filtered = {k: v for k, v in args.items() if k in sig.parameters}
         return fn(**filtered)
 
-    def _error_response(self, call_id: str, error_message: str) -> dict[str, Any]:
+    def _error_response(
+        self,
+        call_id: str,
+        error_message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"error": error_message}
+        if details:
+            payload.update(details)
         return {
             "role": "tool",
             "tool_call_id": call_id,
-            "content": json.dumps({"error": error_message}),
+            "content": json.dumps(payload),
             "is_error": True,
         }
