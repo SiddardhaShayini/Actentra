@@ -1,10 +1,15 @@
 # Actentra Installation & Quickstart Guide
 
-Get started with Actentra in under 5 minutes — verified installation, local `Boundary`, policy configuration, executor registration, authorized vs. blocked actions, postcondition verification, and receipt inspection.
+Get up and running with Actentra in **10 minutes** — no need to read the full architecture first.
+
+Actentra sits between your AI agent (untrusted proposals) and your tools (files, SQL, HTTP, shell). Every tool call passes through a `Boundary` that:
+1. **Evaluates** the call against a fail-closed YAML policy (`ALLOW`, `DENY`, or `ASK`).
+2. **Executes** the tool only when authorized, and optionally **verifies** the real-world result (postcondition).
+3. **Records** a tamper-evident SHA-256 hash-chained receipt in SQLite.
 
 ---
 
-## 1. Installation
+## 1. Installation (1 minute)
 
 Requires **Python 3.12+**.
 
@@ -18,7 +23,8 @@ Or with `uv`:
 uv add actentra
 ```
 
-### From a local clone (for development)
+<details>
+<summary>From a local clone (for development)</summary>
 
 ```powershell
 git clone https://github.com/SiddardhaShayini/Actentra.git
@@ -33,39 +39,53 @@ python -m venv .venv
 pip install -e ".[dev]"
 ```
 
+</details>
+
 Verify installation:
 
 ```powershell
-actentra --help
 actentra --version
-actentra provenance
 python -c "import actentra; from actentra import Boundary, path_resource; print('Actentra ready:', actentra.__version__)"
-```
-
-Access bundled runnable examples and docs directly from an installed wheel (without cloning the repository):
-
-```powershell
-actentra examples list
-actentra examples run minimal_file_write
-actentra examples run minimal_blocked_action
-actentra examples export ./actentra-examples
-actentra docs list
-actentra docs show quickstart
 ```
 
 ---
 
-## 2. Complete Local Python Workflow (ALLOW, DENY, ASK, Verification & Receipt)
+## 2. Policy Verdicts: `ALLOW`, `DENY`, and `ASK` (2 minutes)
 
-The example below walks through the full first-use workflow using only Actentra's public SDK (`actentra`):
-1. Define a fail-closed YAML policy with `ALLOW`, `DENY`, and `ASK` rules.
-2. Create a `Boundary` with `workspace_root` (automatically registering `LocalFSExecutor` and `WorkspaceFileVerifier`).
-3. Observe `ALLOW` (reading a workspace file), `DENY` (blocking `.env`), and `ASK` (blocked without approval, then executed & digest-verified after `grant_approval`).
-4. Inspect the resulting receipt and verify the SQLite SHA-256 hash chain.
+Actentra policies are **fail-closed**: if no rule matches, `defaults.verdict: deny` blocks the call.
+
+| Verdict | What it means | What happens at runtime |
+|---|---|---|
+| `allow` | Safe, pre-authorized action (e.g., reading a workspace file). | Executes immediately. |
+| `deny` | Forbidden action (e.g., reading `.env`, path traversal, shell commands). | Blocked before execution; raises `ActionBlockedError`. |
+| `ask` | Sensitive/mutating action needing human or operator sign-off. | Blocked until approved via `approval_callback` or `boundary.grant_approval(canonical_hash=...)`. |
+
+> **Why `canonical_hash`?** Approvals bind to the exact tool, verb, resource, and parameters (`canonical_hash`). Approving a write to `notes.txt` cannot be reused to overwrite `config.json`.
+
+---
+
+## 3. Execution vs. Verified Success (2 minutes)
+
+A tool function returning `"ok"` does **not** prove the side effect actually happened. Actentra separates **execution** from **verified success**:
+
+| State | `status` | `evidence_status` | Meaning |
+|---|---|---|---|
+| **Unverified execution** | `success` | `locally_observed` | Executor returned without raising, but no independent verifier checked the target state (`verify_postcondition=False`). |
+| **Verified success** | `success` | `externally_verified` | Independent verifier (e.g., `WorkspaceFileVerifier`) confirmed the target state (`exists`, `absent`, or `digest_match`). |
+| **Refuted postcondition** | `failure` | `locally_observed` | Executor ran, but the verifier proved the expected state does **not** hold (e.g., file missing or wrong content digest). |
+| **Unknown / unverified** | `unknown` | `unknown` or `stale` | Executor ran, but verification was unavailable, errored, or inconclusive. |
+
+When using agent adapters (`FunctionCallAdapter`, `LangChainToolWrapper`, `MCPStdioProxy`), refuted and unknown postconditions are **always** surfaced to the agent as explicit non-success errors — the executor's raw return value is never passed off as a verified success.
+
+---
+
+## 4. Complete 10-Minute Local Workflow (3 minutes)
+
+The self-contained script below sets up a workspace, enforces `ALLOW`, `DENY`, and `ASK`, verifies a file write, and inspects the durable receipt:
 
 ```python
 from pathlib import Path
-from actentra import ActionBlockedError, Boundary, path_resource
+from actentra import ActionBlockedError, Boundary, PostconditionFailedError, path_resource
 
 workspace = Path("./workspace").resolve()
 workspace.mkdir(exist_ok=True)
@@ -106,7 +126,7 @@ rules:
     reason: "Workspace writes require explicit approval"
 """
 
-# 1. Create a local Boundary (automatically registers fs.* executors and WorkspaceFileVerifier)
+# 1. Create a local Boundary (registers fs.* executors and WorkspaceFileVerifier)
 boundary = Boundary.from_yaml(
     policy_yaml=POLICY_YAML,
     receipts_db="receipts.db",
@@ -160,43 +180,75 @@ receipt = boundary.inspect_crossing(res.crossing_id)
 print("Lifecycle:", receipt.lifecycle_state, "Chain OK:", boundary.verify_receipts().ok)
 ```
 
-For interactive terminal prompts on `ASK` rules, pass `approval_callback=cli_approval_prompt` to `Boundary.from_yaml(...)`.
+---
 
-You can also register additional built-in executors on any `Boundary`:
-- `boundary.register_fs(workspace_root)` — `fs.list`, `fs.read`, `fs.write`, `fs.delete` + `WorkspaceFileVerifier`
-- `boundary.register_sqlite(db_path)` — `sql.execute` (single-statement, authorizer-enforced)
-- `boundary.register_http(allowed_hosts=[...])` — `http.get`, `http.post`, `http.request` (SSRF & DNS-rebinding defended)
-- `boundary.register_executor("my.tool", fn)` — custom `Callable[[ActionEnvelope, Decision], Any]`
+## 5. Handling Errors and Approvals (2 minutes)
 
-See runnable scripts bundled with the package (`actentra examples list`) and in [`examples/`](../../examples/):
-- [`examples/minimal_file_write.py`](../../examples/minimal_file_write.py)
-- [`examples/minimal_blocked_action.py`](../../examples/minimal_blocked_action.py)
-- [`examples/agent_function_calling.py`](../../examples/agent_function_calling.py)
-- [`examples/real_agent_demo/run_demo.py`](../../examples/real_agent_demo/run_demo.py)
+### Catching policy blocks and postcondition failures
+
+```python
+from actentra import ActionBlockedError, PostconditionFailedError
+
+try:
+    res = boundary.run(
+        tool="fs.write",
+        verb="write",
+        resource=write_target,
+        params=write_params,
+        verify_postcondition=True,
+        raise_on_postcondition_failure=True,
+    )
+except ActionBlockedError as exc:
+    # Policy denied (DENY) or held for approval (ASK/HOLD)
+    print(f"Blocked [{exc.decision.verdict.value}]: {exc.decision.reason}")
+    print("Diagnostic:", exc.to_diagnostic())
+except PostconditionFailedError as exc:
+    # Execution ran, but verification was refuted or unknown
+    print(f"Verification {exc.outcome_status}: {exc}")
+    print("Summary:", exc.to_outcome_summary())
+```
+
+### Two ways to handle `ASK` approvals
+
+1. **Interactive terminal prompt** — pass `approval_callback=cli_approval_prompt` to `Boundary.from_yaml(...)`.
+2. **Programmatic / UI approval** — catch `ActionBlockedError` (or check `held.allowed is False` with `raise_on_blocked=False`), get operator confirmation, call `boundary.grant_approval(canonical_hash=...)`, and retry the exact same action.
+
+### Minimal working agent example
+
+Run the bundled minimal agent loop right away (no external API keys required):
+
+```powershell
+actentra examples run minimal_agent_integration
+```
+
+Or inspect [`examples/minimal_agent_integration.py`](../../examples/minimal_agent_integration.py), which shows an LLM proposing `ALLOW`, `DENY`, and `ASK` actions, operator approval by `canonical_hash`, postcondition verification, and receipt inspection.
+
+For OpenAI function-calling, LangChain, and MCP integrations, see [`examples/agent_function_calling.py`](../../examples/agent_function_calling.py) and the [AI-Agent Integration Guide](ai-agent-integration.md).
 
 ---
 
-## 3. CLI Policy Check, Dry-Run, & Log Verification
+## 6. CLI Quick Reference
 
 ```powershell
-# Generate a starter policy scoped to your current workspace
+# Generate and validate a starter policy for the current directory
 actentra init --workspace .
 actentra policy check actentra.policy.yaml
 
-# Compute canonical path resources for the current workspace and simulate allow vs. deny
+# Simulate allow vs. deny before running an agent
 python -c "from actentra import path_resource; print(path_resource('notes.txt'))"
-actentra dry-run -p actentra.policy.yaml -t fs.read -r "<printed-path-resource-for-notes>" -v read
-
-python -c "from actentra import path_resource; print(path_resource('.env'))"
-actentra dry-run -p actentra.policy.yaml -t fs.read -r "<printed-path-resource-for-env>" -v read
+actentra dry-run -p actentra.policy.yaml -t fs.read -r "<printed-path-resource>" -v read
 
 # Verify SQLite hash-chain & envelope integrity
 actentra verify-log receipts.db -e
+
+# Browse bundled examples and docs
+actentra examples list
+actentra docs list
 ```
 
 ---
 
-## 4. Next Steps
+## 7. Next Steps
 
 - [AI-Agent Integration Guide](ai-agent-integration.md) — `FunctionCallAdapter`, `LangChainToolWrapper`, and `MCPStdioProxy`.
 - [Developer Guide](developer-guide.md) — Custom executors, policies, approvals, and error handling.
