@@ -12,10 +12,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-import httpx
 import pytest
-from langchain_core.tools import tool as lc_tool
-from openai import OpenAI
 
 from actentra import (
     ActionBlockedError,
@@ -29,6 +26,12 @@ from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore, verify_log
 from actentra_executors.verifiers import WorkspaceFileVerifier
 from actentra_gateway.mcp_proxy import MCPStdioProxy
+
+httpx = pytest.importorskip("httpx")
+lc_tools = pytest.importorskip("langchain_core.tools")
+openai_mod = pytest.importorskip("openai")
+lc_tool = lc_tools.tool
+OpenAI = openai_mod.OpenAI
 
 OLLAMA_BASE_URL = os.getenv("ACTENTRA_OLLAMA_BASE_URL", "http://localhost:11434/v1")
 OLLAMA_MODEL = os.getenv("ACTENTRA_OLLAMA_MODEL", "qwen3:1.7b")
