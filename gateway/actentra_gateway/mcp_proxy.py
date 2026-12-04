@@ -10,6 +10,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import IO, Any, Literal
 
+from actentra.adapters.function_calling import (
+    _EXEC_ARG_KEYS,
+    _PATH_ARG_KEYS,
+    _URL_ARG_KEYS,
+    _is_resource_sensitive_tool,
+)
 from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
 from actentra_core.canonicalize import hash_canonical
 from actentra_core.envelope import EnvelopeError, ProvenanceItem, build_envelope
@@ -62,18 +68,23 @@ def default_mcp_tool_mapper(name: str, arguments: dict[str, Any]) -> MCPToolMapp
     norm_name = name.strip().lower()
     mapped_tool, mapped_verb = _DEFAULT_TOOL_MAP.get(norm_name, (f"mcp.{norm_name}", "other"))
 
-    for key in ("path", "file_path", "target_file", "directory", "dir"):
-        val = arguments.get(key)
-        if isinstance(val, str):
-            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=f"path:{val}")
+    res_val = arguments.get("resource")
+    if isinstance(res_val, str) and res_val.strip():
+        return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=res_val.strip())
 
-    for key in ("url", "uri", "endpoint"):
+    for key in _PATH_ARG_KEYS:
         val = arguments.get(key)
-        if isinstance(val, str):
-            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=val)
+        if isinstance(val, str) and val.strip():
+            res_str = val if val.startswith("path:") else f"path:{val}"
+            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=res_str)
+
+    for key in _URL_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=val.strip())
 
     query = arguments.get("query") or arguments.get("sql")
-    if isinstance(query, str):
+    if isinstance(query, str) and query.strip():
         upper = query.lstrip().upper()
         if mapped_verb == "other":
             mapped_verb = (
@@ -85,6 +96,20 @@ def default_mcp_tool_mapper(name: str, arguments: dict[str, Any]) -> MCPToolMapp
             )
         db_res = str(arguments.get("database", "sqlite:///default.db"))
         return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=db_res)
+
+    for key in _EXEC_ARG_KEYS:
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            cmd_head = val.strip().split()[0]
+            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=f"exec:{cmd_head}")
+
+    if _is_resource_sensitive_tool(norm_name, mapped_verb) or _is_resource_sensitive_tool(
+        mapped_tool, mapped_verb
+    ):
+        raise ValueError(
+            f"Cannot determine target resource for security-sensitive MCP tool {name!r} "
+            f"(mapped={mapped_tool!r}, verb={mapped_verb!r})"
+        )
 
     return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=f"mcp:{norm_name}")
 
@@ -180,7 +205,17 @@ class MCPStdioProxy:
                 },
             }
 
-        mapped = self._tool_mapper(raw_name, raw_args)
+        try:
+            mapped = self._tool_mapper(raw_name, raw_args)
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": f"Actentra blocked action: {exc}"}],
+                    "isError": True,
+                },
+            }
 
         # Anti-rug-pull guard (CVE-2025-54136): reject tools whose schema/description changed.
         if raw_name in self._poisoned_tools:

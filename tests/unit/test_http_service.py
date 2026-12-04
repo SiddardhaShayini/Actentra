@@ -191,7 +191,13 @@ def _dispatch_handler(
     handler = ActentraHTTPHandler.__new__(ActentraHTTPHandler)
     server_mock = MagicMock()
     server_mock.services = services
-    server_mock.auth_token = None
+    server_mock.auth_token = "test-loopback-operator-token"
+    server_mock.token_principals = None
+    server_mock.cert_registry = None
+    server_mock.require_client_cert = False
+    server_mock.deployment_mode = "local"
+    server_mock.allow_unauthenticated_loopback = False
+    server_mock.allowed_hosts = ()
     server_mock.boundary = services.boundary
     handler.server = server_mock
     handler.request_version = "HTTP/1.1"
@@ -210,7 +216,12 @@ def _dispatch_handler(
     else:
         body_bytes = b""
 
-    hdrs = {"Content-Length": str(len(body_bytes)), "Content-Type": "application/json"}
+    hdrs = {
+        "Content-Length": str(len(body_bytes)),
+        "Content-Type": "application/json",
+        "Authorization": "Bearer test-loopback-operator-token",
+        "X-Actentra-Identity": "http-client",
+    }
     if headers:
         hdrs.update(headers)
     handler.headers = hdrs  # type: ignore[assignment]

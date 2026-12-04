@@ -31,16 +31,96 @@ def _infer_verb_from_name(name: str) -> str:
     return "other"
 
 
-def _default_resource_extractor(args: dict[str, Any], fallback_tool: str) -> str:
-    for key in ("resource", "path", "file_path", "target_path", "filepath", "url", "endpoint"):
+_PATH_ARG_KEYS: tuple[str, ...] = (
+    "path",
+    "file_path",
+    "target_path",
+    "filepath",
+    "target_file",
+    "filename",
+    "file",
+    "directory",
+    "dir",
+    "dest",
+    "destination",
+)
+_URL_ARG_KEYS: tuple[str, ...] = ("url", "uri", "endpoint", "target_url")
+_SQL_ARG_KEYS: tuple[str, ...] = ("query", "sql")
+_EXEC_ARG_KEYS: tuple[str, ...] = ("command", "cmd")
+_RESOURCE_SENSITIVE_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "list_dir",
+        "list_directory",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "remove_file",
+        "http_request",
+        "http_get",
+        "http_post",
+        "fetch",
+        "sql_query",
+        "sql_execute",
+        "execute_command",
+        "run_command",
+    }
+)
+
+
+def _is_resource_sensitive_tool(tool_name: str, verb: str) -> bool:
+    """Return True if falling back to tool:<name> would risk bypassing resource policies."""
+    norm = tool_name.strip().lower()
+    if norm.startswith(("fs.", "http.", "net.http", "webhook.", "sql.", "shell.")):
+        return True
+    if norm in _RESOURCE_SENSITIVE_TOOLS:
+        return True
+    if verb.strip().lower() in ("delete", "network", "exec"):
+        return True
+    return any(
+        tok in norm for tok in ("file", "dir", "path", "http", "url", "sql", "shell", "cmd", "exec")
+    )
+
+
+def _default_resource_extractor(
+    args: dict[str, Any],
+    fallback_tool: str,
+    *,
+    verb: str = "other",
+    prefix: str = "tool",
+) -> str:
+    """Extract a canonical resource identifier from well-known tool argument keys."""
+    res_val = args.get("resource")
+    if isinstance(res_val, str) and res_val.strip():
+        return res_val.strip()
+
+    for key in _PATH_ARG_KEYS:
         val = args.get(key)
         if isinstance(val, str) and val.strip():
-            if key in ("path", "file_path", "target_path", "filepath") and not val.startswith(
-                "path:"
-            ):
-                return f"path:{val}"
-            return val
-    return f"tool:{fallback_tool}"
+            return val if val.startswith("path:") else f"path:{val}"
+
+    for key in _URL_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    for key in _SQL_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return str(args.get("database", "sqlite:///default.db"))
+
+    for key in _EXEC_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            cmd_head = val.strip().split()[0]
+            return f"exec:{cmd_head}"
+
+    if _is_resource_sensitive_tool(fallback_tool, verb):
+        raise ValueError(
+            f"Cannot determine target resource for security-sensitive tool {fallback_tool!r} "
+            f"(verb={verb!r}); supply a recognized resource argument or configure resource_fn"
+        )
+    return f"{prefix}:{fallback_tool}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +163,9 @@ class FunctionCallAdapter:
         """Register a Python callable under a tool name."""
         clean_name = name.strip()
         inferred_verb = verb or _infer_verb_from_name(clean_name)
-        res_fn = resource_fn or (lambda args: _default_resource_extractor(args, clean_name))
+        res_fn = resource_fn or (
+            lambda args: _default_resource_extractor(args, clean_name, verb=inferred_verb)
+        )
 
         self._tools[clean_name] = ProtectedTool(
             name=clean_name,

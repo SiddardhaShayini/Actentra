@@ -819,7 +819,7 @@ class Boundary:
         provenance: list[ProvenanceItem] | tuple[ProvenanceItem, ...] = (),
         warrant: Warrant | dict[str, Any] | None = None,
         idempotency_key: str | None = None,
-        verify_postcondition: bool = False,
+        verify_postcondition: bool | None = None,
         postcondition_claim: str | None = None,
         postcondition_expected_digest: str | None = None,
         raise_on_postcondition_failure: bool = False,
@@ -827,6 +827,15 @@ class Boundary:
         caller_context: CallerContext | None = None,
     ) -> Any:
         """Evaluate an action, record a durable decision, enforce verdict, and record outcome."""
+        norm_verb = verb.strip().lower()
+        norm_res = resource.strip().lower()
+        auto_verify = (
+            verify_postcondition is None
+            and self._verifier is not None
+            and norm_verb in ("write", "delete")
+            and norm_res.startswith("path:")
+        )
+        effective_verify = auto_verify if verify_postcondition is None else verify_postcondition
         result, _crossing_id = self._execute_internal(
             tool=tool,
             verb=verb,
@@ -838,12 +847,13 @@ class Boundary:
             provenance=provenance,
             warrant=warrant,
             idempotency_key=idempotency_key,
-            verify_postcondition=verify_postcondition,
+            verify_postcondition=effective_verify,
             postcondition_claim=postcondition_claim,
             postcondition_expected_digest=postcondition_expected_digest,
             raise_on_postcondition_failure=raise_on_postcondition_failure,
             strict_postconditions=strict_postconditions,
             caller_context=caller_context,
+            auto_default_postcondition=auto_verify,
         )
         return result
 

@@ -328,8 +328,11 @@ def _dispatch_http(
     server_mock = MagicMock()
     server_mock.services = services
     server_mock.boundary = services.boundary
-    server_mock.auth_token = None
+    server_mock.auth_token = "test-loopback-operator-token"
     server_mock.token_principals = None
+    server_mock.cert_registry = None
+    server_mock.require_client_cert = False
+    server_mock.allow_unauthenticated_loopback = False
     handler.server = server_mock
     handler.request_version = "HTTP/1.1"
     handler.requestline = f"{method} {path} HTTP/1.1"
@@ -338,7 +341,11 @@ def _dispatch_http(
     handler.wfile = io.BytesIO()
 
     body_bytes = json.dumps(data).encode("utf-8") if data is not None else b""
-    hdrs = {"Content-Length": str(len(body_bytes)), "Content-Type": "application/json"}
+    hdrs = {
+        "Content-Length": str(len(body_bytes)),
+        "Content-Type": "application/json",
+        "Authorization": "Bearer test-loopback-operator-token",
+    }
     if headers:
         hdrs.update(headers)
     handler.headers = hdrs  # type: ignore[assignment]

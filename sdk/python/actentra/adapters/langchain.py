@@ -37,7 +37,7 @@ class LangChainToolWrapper:
         self.description: str = str(desc)
         self.verb: str = verb or _infer_verb_from_name(self.name)
         self.resource_fn: ResourceFn = resource_fn or (
-            lambda args: _default_resource_extractor(args, self.name)
+            lambda args: _default_resource_extractor(args, self.name, verb=self.verb)
         )
         self._provenance = tuple(provenance)
         self._user_goal = user_goal
