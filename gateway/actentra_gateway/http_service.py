@@ -397,6 +397,9 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
         if delegation_reg is None:
             delegation_reg = get_default_delegation_registry()
 
+        raw_unsafe_loopback = getattr(server_obj, "allow_unauthenticated_loopback", False)
+        allow_unauthenticated_loopback = raw_unsafe_loopback is True
+
         client_cert = self._extract_tls_client_cert()
         return resolve_http_caller_context(
             headers=headers_dict,
@@ -408,6 +411,7 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
             cert_registry=cert_registry,
             require_client_cert=require_client_cert,
             enforce_strict_shared_token=enforce_strict,
+            allow_unauthenticated_loopback=allow_unauthenticated_loopback,
         )
 
     def _validate_host_header(self) -> bool:
@@ -1928,7 +1932,7 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if caller_ctx.authenticated and not caller_ctx.is_trusted_operator:
+            if not caller_ctx.is_trusted_operator:
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {
@@ -1955,7 +1959,7 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if caller_ctx.authenticated and not caller_ctx.is_trusted_operator:
+            if not caller_ctx.is_trusted_operator:
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
                     {
@@ -2155,6 +2159,7 @@ class ActentraHTTPServer(ThreadingHTTPServer):
         token_principals: dict[str, Any] | None = None,
         cert_principals: dict[str, Any] | MTLSPrincipalRegistry | None = None,
         unsafe_allow_remote: bool = False,
+        allow_unauthenticated_loopback: bool = False,
         deployment_mode: DeploymentMode | str = DeploymentMode.LOCAL,
         security_profile: SecurityProfile | str = SecurityProfile.LOCAL_DEV,
         checkpoint_anchor: CheckpointAnchor | None = None,
@@ -2185,6 +2190,16 @@ class ActentraHTTPServer(ThreadingHTTPServer):
             or mode != DeploymentMode.LOCAL
         )
         is_remote_mode = mode in (DeploymentMode.REMOTE, DeploymentMode.PRIVATE_NETWORK)
+
+        if allow_unauthenticated_loopback and (
+            profile in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION)
+            or is_remote_mode
+            or host not in _LOOPBACK_HOSTS
+        ):
+            raise ValueError(
+                "allow_unauthenticated_loopback is prohibited in controlled_pilot, "
+                "external_production, and non-loopback/remote deployment modes"
+            )
 
         if profile == SecurityProfile.EXTERNAL_PRODUCTION:
             if not token_principals and not cert_principals:
@@ -2258,6 +2273,7 @@ class ActentraHTTPServer(ThreadingHTTPServer):
         self.allowed_hosts = tuple(allowed_hosts) if allowed_hosts else ()
         self.trusted_proxies = frozenset(trusted_proxies) if trusted_proxies else frozenset()
         self.request_timeout = request_timeout
+        self.allow_unauthenticated_loopback = allow_unauthenticated_loopback
 
         self._revoked_tokens: set[str] = set()
         self._token_lock = threading.Lock()
@@ -2410,6 +2426,7 @@ def create_gateway_server(
     token_principals: dict[str, Any] | None = None,
     cert_principals: dict[str, Any] | MTLSPrincipalRegistry | None = None,
     unsafe_allow_remote: bool = False,
+    allow_unauthenticated_loopback: bool = False,
     deployment_mode: DeploymentMode | str = DeploymentMode.LOCAL,
     security_profile: SecurityProfile | str = SecurityProfile.LOCAL_DEV,
     checkpoint_anchor: CheckpointAnchor | None = None,
@@ -2434,6 +2451,7 @@ def create_gateway_server(
         token_principals=token_principals,
         cert_principals=cert_principals,
         unsafe_allow_remote=unsafe_allow_remote,
+        allow_unauthenticated_loopback=allow_unauthenticated_loopback,
         deployment_mode=deployment_mode,
         security_profile=security_profile,
         checkpoint_anchor=checkpoint_anchor,
@@ -2461,6 +2479,7 @@ def serve_http(
     token_principals: dict[str, Any] | None = None,
     cert_principals: dict[str, Any] | MTLSPrincipalRegistry | None = None,
     unsafe_allow_remote: bool = False,
+    allow_unauthenticated_loopback: bool = False,
     deployment_mode: DeploymentMode | str = DeploymentMode.LOCAL,
     security_profile: SecurityProfile | str = SecurityProfile.LOCAL_DEV,
     checkpoint_anchor: CheckpointAnchor | None = None,
@@ -2486,6 +2505,7 @@ def serve_http(
         token_principals=token_principals,
         cert_principals=cert_principals,
         unsafe_allow_remote=unsafe_allow_remote,
+        allow_unauthenticated_loopback=allow_unauthenticated_loopback,
         deployment_mode=deployment_mode,
         security_profile=security_profile,
         checkpoint_anchor=checkpoint_anchor,

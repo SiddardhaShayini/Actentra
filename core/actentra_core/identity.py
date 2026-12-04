@@ -72,16 +72,24 @@ DEFAULT_AGENT_SCOPES: tuple[str, ...] = (
 DEFAULT_LOOPBACK_SCOPES: tuple[str, ...] = (
     "crossings:propose",
     "crossings:read",
+    "receipts:read",
+    "policies:read",
+    "sessions:read",
+    "leases:read",
+    "handoffs:read",
+    "evidence:read",
+)
+DEFAULT_UNSAFE_DEV_LOOPBACK_SCOPES: tuple[str, ...] = (
+    *DEFAULT_LOOPBACK_SCOPES,
+    "crossings:approve",
+    "crossings:execute",
+    "crossings:claim",
+    "crossings:outcome",
     "handoffs:create",
     "handoffs:advance",
     "handoffs:verify",
     "leases:acquire",
     "leases:release",
-    "crossings:approve",
-    "crossings:execute",
-    "crossings:claim",
-    "crossings:outcome",
-    "system:admin",
 )
 
 
@@ -882,21 +890,23 @@ class CallerContext:
     @property
     def is_trusted_operator(self) -> bool:
         """True if the caller is an authenticated operator, local process, or holds system:admin."""
+        if not self.authenticated:
+            return False
         if "system:admin" in self.scopes or "*" in self.scopes:
             return True
-        return self.authenticated and self.principal_type in (
+        return self.principal_type in (
             PrincipalType.LOCAL_PROCESS,
             PrincipalType.AUTHENTICATED_OPERATOR,
         )
 
     @property
     def is_approver(self) -> bool:
-        """True if caller has human approver or operator authority to approve crossings."""
+        """True if caller has authenticated human approver or operator authority."""
+        if not self.authenticated:
+            return False
         if self.is_trusted_operator:
             return True
-        if self.authenticated and self.principal_type == PrincipalType.HUMAN_APPROVER:
-            return self.has_scope("crossings:approve")
-        if not self.authenticated and self.trust_domain == "local_loopback":
+        if self.principal_type == PrincipalType.HUMAN_APPROVER:
             return self.has_scope("crossings:approve")
         return False
 
@@ -1428,6 +1438,7 @@ def resolve_http_caller_context(
     cert_registry: MTLSPrincipalRegistry | None = None,
     require_client_cert: bool = False,
     enforce_strict_shared_token: bool = False,
+    allow_unauthenticated_loopback: bool = False,
 ) -> CallerContext:
     """Resolve caller context from HTTP headers, strictly verifying credentials and delegation."""
     auth_header = headers.get("authorization", "").strip()
@@ -1882,8 +1893,20 @@ def resolve_http_caller_context(
             authenticated_principal_id=cert_binding.principal_id,
         )
 
-    # In loopback mode without expected_token, classify as loopback caller
+    # In loopback mode without expected_token: fail closed on privileged scopes unless
+    # unsafe dev override is explicitly enabled.
     if remote_addr in ("127.0.0.1", "::1", "localhost"):
+        if allow_unauthenticated_loopback and not has_server_auth:
+            return CallerContext(
+                principal_type=PrincipalType.LOCAL_PROCESS,
+                principal_id=client_identity or f"loopback-dev@{remote_addr}",
+                authenticated=True,
+                trust_domain="local_loopback_dev",
+                scopes=DEFAULT_UNSAFE_DEV_LOOPBACK_SCOPES,
+                allowed_agents=("*",),
+                claimed_identity=client_identity or None,
+                authenticated_principal_id=client_identity or f"loopback-dev@{remote_addr}",
+            )
         loop_scopes = (
             DEFAULT_LOOPBACK_SCOPES
             if not has_server_auth

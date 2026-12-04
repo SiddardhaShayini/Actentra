@@ -1015,6 +1015,13 @@ def serve_cmd(
             help="Explicitly permit non-loopback network binding.",
         ),
     ] = False,
+    unsafe_unauthenticated_loopback: Annotated[
+        bool,
+        typer.Option(
+            "--unsafe-unauthenticated-loopback",
+            help="Explicitly permit unauthenticated approvals/execution on local loopback.",
+        ),
+    ] = False,
     ttl: Annotated[float, typer.Option("--ttl", help="Approval TTL in seconds.")] = 300.0,
     workspace: Annotated[
         Path | None,
@@ -1076,6 +1083,7 @@ def serve_cmd(
             approval_ttl_seconds=ttl,
             auth_token=auth_token,
             unsafe_allow_remote=unsafe_allow_remote,
+            allow_unauthenticated_loopback=unsafe_unauthenticated_loopback,
             deployment_mode=mode,
             certfile=cert,
             keyfile=key,
