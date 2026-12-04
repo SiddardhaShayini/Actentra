@@ -165,5 +165,5 @@ uv run actentra serve --policy policies/examples/starter.yaml --port 8080
 ## Platform Support & Audit Status
 
 - **Windows 11 (amd64, Python 3.12):** Primary tested platform (`403 passed, 1 skipped` in unsandboxed [ACTENTRA_POST_REMEDIATION_AUDIT.md](docs/security/audits/ACTENTRA_POST_REMEDIATION_AUDIT.md); `414 passed, 10 skipped` in sandboxed `ed230bc` run).
-- **Ubuntu Linux / macOS:** POSIX `dir_fd` confinement and AES-256-GCM secret fallback are implemented in source (and Kaggle Ubuntu runs exercised `examples/real_agent_demo`), **but** the full `pytest` and POSIX symlink race suites have not yet been executed on Linux or macOS.
+- **Ubuntu Linux / macOS:** POSIX `dir_fd` confinement and AES-256-GCM secret fallback are implemented in source, and GitHub Actions CI (`test-matrix`) runs the full `pytest` suite (including POSIX `dir_fd` and symlink-race tests) across `ubuntu-latest`, `macos-latest`, and `windows-latest` (Python 3.12).
 - **Deployment Verdict:** Suitable for **restricted controlled pilots** under the conditions in [ACTENTRA_POST_REMEDIATION_AUDIT.md](docs/security/audits/ACTENTRA_POST_REMEDIATION_AUDIT.md) Section 10.
