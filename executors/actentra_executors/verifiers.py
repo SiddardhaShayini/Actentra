@@ -21,7 +21,18 @@ from actentra_core.observations import (
     build_observation,
     utc_iso,
 )
-from actentra_executors.fs import _get_fd_real_path
+from actentra_executors.fs import (
+    _INVALID_HANDLE_VALUE,
+    _WIN_FILE_ATTRIBUTE_DIRECTORY,
+    _WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+    _WIN_FILE_FLAG_BACKUP_SEMANTICS,
+    _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+    _WIN_FILE_SHARE_READ,
+    _WIN_GENERIC_READ,
+    _WIN_OPEN_EXISTING,
+    _get_fd_real_path,
+    _kernel32,
+)
 
 _VERIFIER_ID = "actentra.verifier.fs.v1"
 _VERIFIER_VERSION = "1.0.0"
@@ -78,8 +89,39 @@ class WorkspaceFileVerifier:
     def _compute_file_digest(self, path: Path) -> tuple[str, int]:
         if path.is_symlink():
             raise ObservationError(f"Symlink target is not permitted: {path.name!r}")
-        if sys.platform == "win32":
-            fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        if sys.platform == "win32" and _kernel32 is not None:
+            import ctypes
+            import msvcrt
+
+            from actentra_executors.fs import _BY_HANDLE_FILE_INFORMATION
+
+            handle = _kernel32.CreateFileW(
+                str(path),
+                _WIN_GENERIC_READ,
+                _WIN_FILE_SHARE_READ,
+                None,
+                _WIN_OPEN_EXISTING,
+                _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+            if handle == _INVALID_HANDLE_VALUE:
+                raise ObservationError(f"Cannot open file for digest verification: {path.name!r}")
+            try:
+                info = _BY_HANDLE_FILE_INFORMATION()
+                if not _kernel32.GetFileInformationByHandle(
+                    ctypes.c_void_p(handle), ctypes.byref(info)
+                ):
+                    raise ObservationError("Failed to inspect opened file handle")
+                if info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_REPARSE_POINT:
+                    raise ObservationError(
+                        f"Symlink or reparse point target is not permitted: {path.name!r}"
+                    )
+                if info.dwFileAttributes & _WIN_FILE_ATTRIBUTE_DIRECTORY:
+                    raise ObservationError("Target path is not a regular file")
+                fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY | os.O_BINARY)
+            except Exception:
+                _kernel32.CloseHandle(ctypes.c_void_p(handle))
+                raise
         else:
             flags = (
                 os.O_RDONLY

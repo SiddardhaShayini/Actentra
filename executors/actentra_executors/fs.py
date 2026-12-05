@@ -672,9 +672,10 @@ class LocalFSExecutor:
                         os.close(temp_fd)
                         temp_fd = -1
 
-                        # Re-verify parent handle identity before atomic replace
+                        # Re-verify parent handle identity and temp leaf before atomic replace
                         parent_h, parent_id = held[-1]
                         verified_parent = self._win_verify_dir_handle(parent_h, parent_id)
+                        self._win_check_leaf_writable(f"{verified_parent}\\{tmp_name}")
                         try:
                             os.replace(
                                 f"{verified_parent}\\{tmp_name}",

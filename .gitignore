@@ -35,3 +35,6 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local engineering reports and working documents
+.actentra-local/reports/

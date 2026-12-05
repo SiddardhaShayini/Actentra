@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
+import re
+import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
-from actentra_core.canonicalize import canonicalize_json
+from actentra_core.canonicalize import (
+    CanonicalizationError,
+    canonicalize_json,
+    canonicalize_resource,
+    canonicalize_windows_path,
+)
 from actentra_core.envelope import ProvenanceItem
 from actentra_core.identity import CallerContext
+from actentra_executors.sqlite import _infer_verb as _infer_sql_verb
+from actentra_executors.sqlite import _validate_single_statement as _validate_sql_single_statement
 
 ResourceFn = Callable[[dict[str, Any]], str]
 
@@ -47,6 +57,47 @@ _PATH_ARG_KEYS: tuple[str, ...] = (
 _URL_ARG_KEYS: tuple[str, ...] = ("url", "uri", "endpoint", "target_url")
 _SQL_ARG_KEYS: tuple[str, ...] = ("query", "sql")
 _EXEC_ARG_KEYS: tuple[str, ...] = ("command", "cmd")
+_EXEC_STRUCTURED_PROG_KEYS: tuple[str, ...] = ("executable", "program")
+_EXEC_STRUCTURED_ARGV_KEYS: tuple[str, ...] = ("argv", "args")
+_SHELL_FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
+    "\x00",
+    "\n",
+    "\r",
+    ";",
+    "&",
+    "|",
+    ">",
+    "<",
+    "`",
+    "$(",
+    "${",
+    "(",
+    ")",
+)
+_INTERPRETER_EVAL_FLAGS: dict[str, frozenset[str]] = {
+    "sh": frozenset({"-c"}),
+    "bash": frozenset({"-c"}),
+    "zsh": frozenset({"-c"}),
+    "dash": frozenset({"-c"}),
+    "ksh": frozenset({"-c"}),
+    "ash": frozenset({"-c"}),
+    "fish": frozenset({"-c"}),
+    "cmd": frozenset({"/c", "/k"}),
+    "cmd.exe": frozenset({"/c", "/k"}),
+    "powershell": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+    "powershell.exe": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+    "pwsh": frozenset({"-c", "-command", "-encodedcommand", "-enc"}),
+    "python": frozenset({"-c"}),
+    "python3": frozenset({"-c"}),
+    "node": frozenset({"-e", "--eval"}),
+    "perl": frozenset({"-e", "-E"}),
+    "ruby": frozenset({"-e"}),
+}
+_SQL_QUALIFIED_TABLE_RE = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
 _RESOURCE_SENSITIVE_TOOLS: frozenset[str] = frozenset(
     {
         "read_file",
@@ -75,11 +126,283 @@ def _is_resource_sensitive_tool(tool_name: str, verb: str) -> bool:
         return True
     if norm in _RESOURCE_SENSITIVE_TOOLS:
         return True
-    if verb.strip().lower() in ("delete", "network", "exec"):
+    if verb.strip().lower() in ("write", "delete", "network", "exec"):
         return True
     return any(
-        tok in norm for tok in ("file", "dir", "path", "http", "url", "sql", "shell", "cmd", "exec")
+        tok in norm
+        for tok in ("file", "dir", "path", "http", "url", "sql", "shell", "cmd", "exec", "db")
     )
+
+
+def _extract_callable_signature(fn: Callable[..., Any]) -> tuple[frozenset[str], bool]:
+    """Return (explicit_param_names, has_varkw) for a Python callable."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return frozenset(), True
+    params = frozenset(
+        name
+        for name, p in sig.parameters.items()
+        if p.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    )
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    return params, has_varkw
+
+
+def _validate_exec_tokens(tokens: list[str], tool_name: str) -> str:
+    """Validate an executable + argument vector and return canonical ``exec:<prog>``."""
+    if not tokens:
+        raise ValueError(f"Empty command for execution tool {tool_name!r}")
+    prog = tokens[0].strip()
+    if not prog or any(bad in prog for bad in _SHELL_FORBIDDEN_SUBSTRINGS) or any(
+        ch.isspace() for ch in prog
+    ):
+        raise ValueError(
+            f"Unsafe executable token {prog!r} in execution tool {tool_name!r}"
+        )
+    prog_base = os.path.basename(prog).lower()
+    eval_flags = _INTERPRETER_EVAL_FLAGS.get(prog_base)
+    if eval_flags is not None:
+        for arg in tokens[1:]:
+            if arg.strip().lower() in eval_flags:
+                raise ValueError(
+                    f"Inline interpreter command flag {arg!r} for {prog_base!r} is not "
+                    f"permitted without explicit custom resource_fn/tool_mapper"
+                )
+    for arg in tokens[1:]:
+        if "\x00" in arg:
+            raise ValueError(f"NUL byte in command argument for tool {tool_name!r}")
+    return f"exec:{prog}"
+
+
+def _validate_and_resolve_exec(args: dict[str, Any], tool_name: str) -> list[tuple[str, str]]:
+    """Validate structured or string command execution arguments and reject shell metachars."""
+    candidates: list[tuple[str, str]] = []
+
+    prog_val: str | None = None
+    prog_key: str | None = None
+    for key in _EXEC_STRUCTURED_PROG_KEYS:
+        raw = args.get(key)
+        if isinstance(raw, str) and raw.strip():
+            prog_val = raw.strip()
+            prog_key = key
+            break
+
+    argv_val: list[str] | None = None
+    for key in _EXEC_STRUCTURED_ARGV_KEYS:
+        raw_argv = args.get(key)
+        if isinstance(raw_argv, (list, tuple)):
+            if not all(isinstance(x, str) for x in raw_argv):
+                raise ValueError(
+                    f"Execution argument vector '{key}' for {tool_name!r} must contain strings"
+                )
+            argv_val = list(raw_argv)
+            break
+
+    if prog_val is not None:
+        if argv_val and argv_val[0] != prog_val:
+            raise ValueError(
+                f"Conflicting executable {prog_val!r} and argv[0]={argv_val[0]!r} for {tool_name!r}"
+            )
+        rest_args = argv_val[1:] if argv_val and argv_val[0] == prog_val else (argv_val or [])
+        tokens = [prog_val, *rest_args]
+        candidates.append((prog_key or "executable", _validate_exec_tokens(tokens, tool_name)))
+    elif argv_val is not None:
+        if not argv_val:
+            raise ValueError(f"Empty argument vector for execution tool {tool_name!r}")
+        candidates.append(("argv", _validate_exec_tokens(argv_val, tool_name)))
+
+    for key in _EXEC_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_cmd = val.strip()
+            for bad in _SHELL_FORBIDDEN_SUBSTRINGS:
+                if bad in raw_cmd:
+                    raise ValueError(
+                        f"Unsupported shell syntax ({bad!r}) in '{key}' for tool {tool_name!r}: "
+                        "compound commands, chaining, pipelines, redirections, and substitutions "
+                        "are prohibited"
+                    )
+            try:
+                tokens = shlex.split(raw_cmd, posix=True)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed shell command syntax in '{key}' for tool {tool_name!r}: {exc}"
+                ) from exc
+            candidates.append((key, _validate_exec_tokens(tokens, tool_name)))
+
+    return candidates
+
+
+def _validate_and_resolve_sql(
+    args: dict[str, Any],
+    tool_name: str,
+    *,
+    sql_database_default: str = "sqlite:///default.db",
+) -> list[tuple[str, str]]:
+    """Validate SQL query arguments against multi-statement, ATTACH/DETACH, and cross-DB refs."""
+    candidates: list[tuple[str, str]] = []
+    queries: list[tuple[str, str]] = []
+    for key in _SQL_ARG_KEYS:
+        raw_q = args.get(key)
+        if isinstance(raw_q, str) and raw_q.strip():
+            queries.append((key, raw_q.strip()))
+
+    for q_key, raw_q in queries:
+        try:
+            clean_sql = _validate_sql_single_statement(raw_q)
+        except Exception as exc:
+            raise ValueError(
+                f"Unsafe SQL in '{q_key}' for tool {tool_name!r}: {exc}"
+            ) from exc
+
+        for match in _SQL_QUALIFIED_TABLE_RE.finditer(clean_sql):
+            schema_name = match.group(1).lower()
+            if schema_name != "main":
+                raise ValueError(
+                    f"SQL query in '{q_key}' accesses non-main/attached database schema "
+                    f"{match.group(1)!r}, which is not permitted"
+                )
+        # Validate verb classification succeeds (CTE-aware)
+        _infer_sql_verb(clean_sql)
+
+    raw_db = args.get("database")
+    if isinstance(raw_db, str) and raw_db.strip():
+        candidates.append(("database", raw_db.strip()))
+    elif queries:
+        candidates.append((queries[0][0], sql_database_default))
+
+    return candidates
+
+
+def _is_absolute_fs_path(raw_path: str) -> bool:
+    s = raw_path.strip()
+    if s.startswith("/"):
+        return True
+    return len(s) >= 3 and s[0].isascii() and s[0].isalpha() and s[1] == ":" and s[2] in ("/", "\\")
+
+
+def _resolve_path_candidate(raw_val: str) -> str:
+    """Resolve a path argument to its real filesystem identity when absolute."""
+    tail = raw_val[5:].strip() if raw_val.lower().startswith("path:") else raw_val.strip()
+    if _is_absolute_fs_path(tail) or tail.startswith(("\\\\", "//")):
+        try:
+            canon = canonicalize_windows_path(tail, resolve_fs=True)
+            return f"path:{canon}"
+        except CanonicalizationError as exc:
+            raise ValueError(f"Invalid or unsafe filesystem path {raw_val!r}: {exc}") from exc
+    return f"path:{tail}"
+
+
+def _normalize_resource_for_comparison(resource: str) -> str:
+    """Normalize a resource string for conflict comparison, resolving real fs paths."""
+    clean = resource.strip()
+    if clean.lower().startswith("path:"):
+        tail = clean[5:].strip()
+        if _is_absolute_fs_path(tail) or tail.startswith(("\\\\", "//")):
+            return f"path:{canonicalize_windows_path(tail, resolve_fs=True)}"
+        try:
+            return canonicalize_resource(clean)
+        except CanonicalizationError:
+            norm_tail = tail.replace("\\", "/")
+            return f"path:{norm_tail.lower() if os.name == 'nt' else norm_tail}"
+    if clean.lower().startswith(("http://", "https://")):
+        return clean.rstrip("/").lower()
+    return clean
+
+
+def resolve_tool_resource(
+    args: dict[str, Any],
+    fallback_tool: str,
+    *,
+    verb: str = "other",
+    prefix: str = "tool",
+    sql_database_default: str = "sqlite:///default.db",
+    callable_params: frozenset[str] | None = None,
+    has_varkw: bool = True,
+    allow_explicit_resource: bool = False,
+) -> str:
+    """Authoritatively resolve a tool's target resource and fail closed on conflicts or gaps.
+
+    Security Contract:
+    1. Collects all present execution-target arguments (path, URL, SQL, exec/argv).
+    2. Resolves absolute filesystem paths through ``resolve_fs=True`` (symlink/junction realpath).
+    3. Validates shell commands strictly (rejecting chaining, pipes, redirections, substitutions).
+    4. Validates SQL queries against multi-statement, ATTACH/DETACH, PRAGMA, and non-main schemas.
+    5. Rejects any conflict between target arguments or between ``resource`` and target arguments.
+    6. Explicit ``resource`` metadata is NEVER accepted as a substitute for a missing target on
+       sensitive operations unless the callable explicitly declares ``resource`` without
+       ``**kwargs`` (or ``allow_explicit_resource=True`` is configured by the integrator).
+    """
+    raw_explicit = args.get("resource")
+    explicit_resource = (
+        raw_explicit.strip() if isinstance(raw_explicit, str) and raw_explicit.strip() else None
+    )
+
+    target_candidates: list[tuple[str, str]] = []
+
+    for key in _PATH_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            target_candidates.append((key, _resolve_path_candidate(val.strip())))
+
+    for key in _URL_ARG_KEYS:
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            target_candidates.append((key, val.strip()))
+
+    target_candidates.extend(
+        _validate_and_resolve_sql(args, fallback_tool, sql_database_default=sql_database_default)
+    )
+    target_candidates.extend(_validate_and_resolve_exec(args, fallback_tool))
+
+    if target_candidates:
+        first_key, first_res = target_candidates[0]
+        first_norm = _normalize_resource_for_comparison(first_res)
+        for other_key, other_res in target_candidates[1:]:
+            other_norm = _normalize_resource_for_comparison(other_res)
+            if other_norm != first_norm:
+                raise ValueError(
+                    f"Conflicting target resource arguments for tool {fallback_tool!r}: "
+                    f"{first_key}={first_res!r} conflicts with {other_key}={other_res!r}"
+                )
+
+        if explicit_resource is not None:
+            explicit_norm = _normalize_resource_for_comparison(explicit_resource)
+            if explicit_norm != first_norm:
+                raise ValueError(
+                    f"Conflicting resource metadata for tool {fallback_tool!r}: "
+                    f"resource={explicit_resource!r} does not match execution target "
+                    f"{first_key}={first_res!r}"
+                )
+
+        return first_res
+
+    is_sensitive = _is_resource_sensitive_tool(fallback_tool, verb)
+
+    if explicit_resource is not None:
+        # Explicit `resource` is accepted as the actual target ONLY when the tool signature
+        # proves the callable consumes `resource` without `**kwargs` (or integrator opted in).
+        callable_consumes_resource = allow_explicit_resource or (
+            callable_params is not None and "resource" in callable_params and not has_varkw
+        )
+        if callable_consumes_resource:
+            if explicit_resource.lower().startswith("path:"):
+                return _resolve_path_candidate(explicit_resource)
+            return explicit_resource
+        raise ValueError(
+            f"Explicit 'resource' metadata cannot substitute for an unknown or undeclared "
+            f"execution target on tool {fallback_tool!r}; supply a recognized target argument "
+            f"or configure an explicit custom resource_fn/tool_mapper"
+        )
+
+    if is_sensitive:
+        raise ValueError(
+            f"Cannot determine target resource for security-sensitive tool {fallback_tool!r} "
+            f"(verb={verb!r}); supply a recognized resource argument or configure resource_fn"
+        )
+    return f"{prefix}:{fallback_tool}"
 
 
 def _default_resource_extractor(
@@ -88,39 +411,20 @@ def _default_resource_extractor(
     *,
     verb: str = "other",
     prefix: str = "tool",
+    callable_params: frozenset[str] | None = None,
+    has_varkw: bool = True,
+    allow_explicit_resource: bool = False,
 ) -> str:
     """Extract a canonical resource identifier from well-known tool argument keys."""
-    res_val = args.get("resource")
-    if isinstance(res_val, str) and res_val.strip():
-        return res_val.strip()
-
-    for key in _PATH_ARG_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return val if val.startswith("path:") else f"path:{val}"
-
-    for key in _URL_ARG_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-
-    for key in _SQL_ARG_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return str(args.get("database", "sqlite:///default.db"))
-
-    for key in _EXEC_ARG_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            cmd_head = val.strip().split()[0]
-            return f"exec:{cmd_head}"
-
-    if _is_resource_sensitive_tool(fallback_tool, verb):
-        raise ValueError(
-            f"Cannot determine target resource for security-sensitive tool {fallback_tool!r} "
-            f"(verb={verb!r}); supply a recognized resource argument or configure resource_fn"
-        )
-    return f"{prefix}:{fallback_tool}"
+    return resolve_tool_resource(
+        args,
+        fallback_tool,
+        verb=verb,
+        prefix=prefix,
+        callable_params=callable_params,
+        has_varkw=has_varkw,
+        allow_explicit_resource=allow_explicit_resource,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,8 +467,15 @@ class FunctionCallAdapter:
         """Register a Python callable under a tool name."""
         clean_name = name.strip()
         inferred_verb = verb or _infer_verb_from_name(clean_name)
+        callable_params, has_varkw = _extract_callable_signature(fn)
         res_fn = resource_fn or (
-            lambda args: _default_resource_extractor(args, clean_name, verb=inferred_verb)
+            lambda args: _default_resource_extractor(
+                args,
+                clean_name,
+                verb=inferred_verb,
+                callable_params=callable_params,
+                has_varkw=has_varkw,
+            )
         )
 
         self._tools[clean_name] = ProtectedTool(
