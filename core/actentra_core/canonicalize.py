@@ -254,7 +254,9 @@ def canonicalize_windows_path(
     if resolve_fs and result and len(result) >= 3 and result[1:3] == ":/":
         # Resolve symlinks/junctions/8.3 short names on disk when requested.
         real = os.path.realpath(result.replace("/", "\\"))
-        if real.startswith(("\\\\?\\", "\\\\.\\")):
+        if real.startswith("\\\\?\\UNC\\"):
+            real = "\\\\" + real[8:]
+        elif real.startswith(("\\\\?\\", "\\\\.\\")):
             real = real[4:]
         result = canonicalize_windows_path(
             real,

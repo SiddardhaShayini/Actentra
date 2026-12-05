@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from actentra.adapters.function_calling import _default_resource_extractor, _infer_verb_from_name
+from actentra.adapters.function_calling import (
+    _default_resource_extractor,
+    _extract_callable_signature,
+    _infer_verb_from_name,
+)
 from actentra.boundary import Boundary
 from actentra_core.envelope import ProvenanceItem
 from actentra_core.identity import CallerContext
@@ -36,8 +40,27 @@ class LangChainToolWrapper:
         desc = getattr(tool, "description", getattr(tool, "__doc__", "") or "")
         self.description: str = str(desc)
         self.verb: str = verb or _infer_verb_from_name(self.name)
+        underlying_fn = (
+            getattr(tool, "func", None)
+            if callable(getattr(tool, "func", None))
+            else getattr(tool, "_run", None)
+            if callable(getattr(tool, "_run", None))
+            else tool
+            if callable(tool)
+            else None
+        )
+        if underlying_fn is not None:
+            callable_params, has_varkw = _extract_callable_signature(underlying_fn)
+        else:
+            callable_params, has_varkw = frozenset(), True
         self.resource_fn: ResourceFn = resource_fn or (
-            lambda args: _default_resource_extractor(args, self.name, verb=self.verb)
+            lambda args: _default_resource_extractor(
+                args,
+                self.name,
+                verb=self.verb,
+                callable_params=callable_params,
+                has_varkw=has_varkw,
+            )
         )
         self._provenance = tuple(provenance)
         self._user_goal = user_goal

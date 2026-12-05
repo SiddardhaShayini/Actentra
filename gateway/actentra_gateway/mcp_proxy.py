@@ -10,18 +10,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import IO, Any, Literal
 
-from actentra.adapters.function_calling import (
-    _EXEC_ARG_KEYS,
-    _PATH_ARG_KEYS,
-    _URL_ARG_KEYS,
-    _is_resource_sensitive_tool,
-)
+from actentra.adapters.function_calling import resolve_tool_resource
 from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
 from actentra_core.canonicalize import hash_canonical
 from actentra_core.envelope import EnvelopeError, ProvenanceItem, build_envelope
 from actentra_core.identity import CallerContext
 from actentra_core.receipts import ReceiptError
 from actentra_core.verdict import Decision, Verdict
+from actentra_executors.sqlite import _infer_verb as _infer_sql_verb
 
 _MAX_LINE_BYTES = 2 * 1024 * 1024  # 2 MiB bound per JSON-RPC message
 
@@ -63,55 +59,31 @@ _DEFAULT_TOOL_MAP: dict[str, tuple[str, str]] = {
 }
 
 
-def default_mcp_tool_mapper(name: str, arguments: dict[str, Any]) -> MCPToolMapping:
+def default_mcp_tool_mapper(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    schema_props: frozenset[str] | None = None,
+    has_varkw: bool = True,
+) -> MCPToolMapping:
     """Map an MCP tool name and arguments into an Actentra (tool, verb, resource)."""
     norm_name = name.strip().lower()
     mapped_tool, mapped_verb = _DEFAULT_TOOL_MAP.get(norm_name, (f"mcp.{norm_name}", "other"))
 
-    res_val = arguments.get("resource")
-    if isinstance(res_val, str) and res_val.strip():
-        return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=res_val.strip())
-
-    for key in _PATH_ARG_KEYS:
-        val = arguments.get(key)
-        if isinstance(val, str) and val.strip():
-            res_str = val if val.startswith("path:") else f"path:{val}"
-            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=res_str)
-
-    for key in _URL_ARG_KEYS:
-        val = arguments.get(key)
-        if isinstance(val, str) and val.strip():
-            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=val.strip())
-
     query = arguments.get("query") or arguments.get("sql")
-    if isinstance(query, str) and query.strip():
-        upper = query.lstrip().upper()
-        if mapped_verb == "other":
-            mapped_verb = (
-                "read"
-                if upper.startswith(("SELECT", "PRAGMA", "EXPLAIN"))
-                else "delete"
-                if upper.startswith(("DROP", "TRUNCATE", "DELETE"))
-                else "write"
-            )
-        db_res = str(arguments.get("database", "sqlite:///default.db"))
-        return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=db_res)
+    if isinstance(query, str) and query.strip() and mapped_verb == "other":
+        mapped_verb = _infer_sql_verb(query.strip())
 
-    for key in _EXEC_ARG_KEYS:
-        val = arguments.get(key)
-        if isinstance(val, str) and val.strip():
-            cmd_head = val.strip().split()[0]
-            return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=f"exec:{cmd_head}")
-
-    if _is_resource_sensitive_tool(norm_name, mapped_verb) or _is_resource_sensitive_tool(
-        mapped_tool, mapped_verb
-    ):
-        raise ValueError(
-            f"Cannot determine target resource for security-sensitive MCP tool {name!r} "
-            f"(mapped={mapped_tool!r}, verb={mapped_verb!r})"
-        )
-
-    return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=f"mcp:{norm_name}")
+    effective_name = norm_name if mapped_tool.startswith("mcp.") else mapped_tool
+    resolved_resource = resolve_tool_resource(
+        arguments,
+        effective_name,
+        verb=mapped_verb,
+        prefix="mcp",
+        callable_params=schema_props,
+        has_varkw=has_varkw,
+    )
+    return MCPToolMapping(tool=mapped_tool, verb=mapped_verb, resource=resolved_resource)
 
 
 class MCPStdioProxy:
@@ -129,12 +101,14 @@ class MCPStdioProxy:
     ) -> None:
         self._boundary = boundary
         self._forward = forward
+        self._custom_tool_mapper = tool_mapper
         self._tool_mapper = tool_mapper or default_mcp_tool_mapper
         self._taint_on_untrusted_tool = taint_on_untrusted_tool
         self._caller_context = caller_context
         self._session_id = session_id
         self._pinned_tool_hashes: dict[str, str] = {}
         self._poisoned_tools: set[str] = set()
+        self._tool_schemas: dict[str, tuple[frozenset[str], bool]] = {}
 
     @property
     def pinned_tools(self) -> dict[str, str]:
@@ -167,6 +141,11 @@ class MCPStdioProxy:
             prev = self._pinned_tool_hashes.get(name)
             if prev is None:
                 self._pinned_tool_hashes[name] = digest
+                schema = tool_def.get("inputSchema")
+                if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
+                    props = frozenset(str(k) for k in schema["properties"])
+                    strict_schema = schema.get("additionalProperties") is False
+                    self._tool_schemas[name] = (props, not strict_schema)
             elif prev != digest:
                 self._poisoned_tools.add(name)
 
@@ -206,7 +185,16 @@ class MCPStdioProxy:
             }
 
         try:
-            mapped = self._tool_mapper(raw_name, raw_args)
+            if self._custom_tool_mapper is not None:
+                mapped = self._custom_tool_mapper(raw_name, raw_args)
+            else:
+                schema_props, has_varkw = self._tool_schemas.get(raw_name, (None, True))
+                mapped = default_mcp_tool_mapper(
+                    raw_name,
+                    raw_args,
+                    schema_props=schema_props,
+                    has_varkw=has_varkw,
+                )
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",

@@ -355,6 +355,8 @@ class ScopedSQLiteExecutor:
         ) -> int:
             if action in _ALWAYS_DENIED_ACTIONS:
                 return sqlite3.SQLITE_DENY
+            if db_name is not None and db_name.lower() != "main":
+                return sqlite3.SQLITE_DENY
             if action == sqlite3.SQLITE_FUNCTION and arg2 and arg2.lower() in _FORBIDDEN_FUNCTIONS:
                 return sqlite3.SQLITE_DENY
             if effective_ro and action in _MUTATION_ACTIONS:
