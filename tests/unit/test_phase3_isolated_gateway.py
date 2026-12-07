@@ -1008,10 +1008,25 @@ def test_tier1_sandbox_selects_macos_seatbelt(monkeypatch: pytest.MonkeyPatch) -
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt behavior is tested on macOS")
 def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Path) -> None:
+    from actentra_gateway.isolation.macos_sandbox import _build_seatbelt_profile
+
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     temp_dir = tmp_path / "worker-temp"
     temp_dir.mkdir()
+    worker_profile = WorkerCapabilityProfile(
+        worker_id="macos-boundary",
+        allowed_tools=("fs.read",),
+        workspace_root=workspace,
+        control_dir=tmp_path / "control",
+        temp_dir=temp_dir,
+    )
+    sbpl = _build_seatbelt_profile(
+        profile=worker_profile,
+        executable=Path(sys.executable),
+        cwd=workspace,
+        pythonpath=os.environ.get("PYTHONPATH", ""),
+    )
     host_secret = tmp_path / "host-secret.txt"
     host_secret.write_text("not-for-worker", encoding="utf-8")
     outside_write = tmp_path / "host-write.txt"
@@ -1043,13 +1058,7 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
     ]
     sandbox_proc = MacOSSeatbeltSandbox().spawn(
         command,
-        profile=WorkerCapabilityProfile(
-            worker_id="macos-boundary",
-            allowed_tools=("fs.read",),
-            workspace_root=workspace,
-            control_dir=tmp_path / "control",
-            temp_dir=temp_dir,
-        ),
+        profile=worker_profile,
         env=dict(os.environ),
         cwd=workspace,
     )
@@ -1057,8 +1066,22 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
         return_code = sandbox_proc.wait(timeout=10.0)
         stdout = sandbox_proc.stdout.read().decode("utf-8")
         stderr = sandbox_proc.stderr.read().decode("utf-8")
+        framework_python = (
+            Path(sys.base_prefix)
+            / "Resources"
+            / "Python.app"
+            / "Contents"
+            / "MacOS"
+            / "Python"
+        )
+        process_exec_rule = next(
+            line for line in sbpl.splitlines() if line.startswith("(allow process-exec")
+        )
         assert return_code == 0, (
-            f"worker exited {return_code}; stdout={stdout!r}; stderr={stderr!r}"
+            f"worker exited {return_code}; stdout={stdout!r}; stderr={stderr!r}; "
+            f"python={sys.executable!r}; base_prefix={sys.base_prefix!r}; "
+            f"framework_python_exists={framework_python.is_file()}; "
+            f"process_exec_rule={process_exec_rule!r}"
         )
         assert "host-read-denied" in stdout
         assert "host-write-denied" in stdout
