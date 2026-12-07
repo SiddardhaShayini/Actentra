@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
+from actentra_core.adapters import AdapterRequest, AdapterValidationError
 from actentra_core.canonicalize import (
     CanonicalizationError,
     canonicalize_json,
@@ -20,6 +21,7 @@ from actentra_core.canonicalize import (
 )
 from actentra_core.envelope import ProvenanceItem
 from actentra_core.identity import CallerContext
+from actentra_core.schema import validate_schema_definition
 from actentra_executors.sqlite import _infer_verb as _infer_sql_verb
 from actentra_executors.sqlite import _validate_single_statement as _validate_sql_single_statement
 
@@ -434,6 +436,19 @@ class ProtectedTool:
     verb: str
     resource_fn: ResourceFn
     description: str = ""
+    input_schema: dict[str, Any] | None = None
+
+
+def _strict_json_loads_no_duplicates(raw_text: str) -> Any:
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(raw_text, object_pairs_hook=_reject_dup_keys)
 
 
 class FunctionCallAdapter:
@@ -463,9 +478,12 @@ class FunctionCallAdapter:
         verb: str | None = None,
         resource_fn: ResourceFn | None = None,
         description: str = "",
+        input_schema: dict[str, Any] | None = None,
     ) -> None:
         """Register a Python callable under a tool name."""
         clean_name = name.strip()
+        if input_schema is not None:
+            validate_schema_definition(input_schema)
         inferred_verb = verb or _infer_verb_from_name(clean_name)
         callable_params, has_varkw = _extract_callable_signature(fn)
         res_fn = resource_fn or (
@@ -484,6 +502,7 @@ class FunctionCallAdapter:
             verb=inferred_verb,
             resource_fn=res_fn,
             description=description,
+            input_schema=input_schema,
         )
 
     def execute_call(
@@ -546,8 +565,8 @@ class FunctionCallAdapter:
                     raise ValueError(err_msg)
                 return self._error_response(call_id, err_msg)
             try:
-                decoded_args = json.loads(raw_args)
-            except json.JSONDecodeError as exc:
+                decoded_args = _strict_json_loads_no_duplicates(raw_args)
+            except (json.JSONDecodeError, ValueError) as exc:
                 if self._raise_on_blocked:
                     raise ValueError(f"Invalid JSON in tool arguments: {exc}") from exc
                 return self._error_response(call_id, f"Invalid JSON in tool arguments: {exc}")
@@ -586,17 +605,31 @@ class FunctionCallAdapter:
             return self._error_response(call_id, err_msg)
 
         effective_ctx = caller_context or self._caller_context
+        adapter_req = AdapterRequest(
+            adapter_id="first_party:openai_function_calling",
+            adapter_version="1.0.0",
+            source_protocol="openai_function_calling",
+            adapter_trust="first_party_verified",
+            call_id=call_id,
+            session_id=self._boundary._session_id,
+            agent_id=self._boundary._agent_id,
+            tool=tool_obj.name,
+            verb=tool_obj.verb,
+            resource=resource,
+            params=args,
+            provenance=tuple(provenance),
+            user_goal=user_goal,
+            framework=self._boundary._framework,
+            model=self._boundary._model,
+            idempotency_key=idempotency_key,
+            caller_context=effective_ctx,
+        )
         try:
-            result = self._boundary.execute(
-                tool=tool_obj.name,
-                verb=tool_obj.verb,
-                resource=resource,
-                params=args,
+            result = self._boundary.execute_request(
+                adapter_req,
+                input_schema=tool_obj.input_schema,
                 fn=lambda _env, _dec: self._invoke_callable(tool_obj.fn, args),
-                provenance=provenance,
-                user_goal=user_goal,
                 caller_context=effective_ctx,
-                idempotency_key=idempotency_key,
                 raise_on_postcondition_failure=True,
             )
             content_str = (
@@ -608,6 +641,10 @@ class FunctionCallAdapter:
                 "content": content_str,
                 "is_error": False,
             }
+        except AdapterValidationError as exc:
+            if self._raise_on_blocked:
+                raise
+            return self._error_response(call_id, f"Validation failed ({exc.code}): {exc}")
         except ActionBlockedError as exc:
             if self._raise_on_blocked:
                 raise

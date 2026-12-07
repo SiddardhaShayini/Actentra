@@ -12,10 +12,16 @@ from typing import IO, Any, Literal
 
 from actentra.adapters.function_calling import resolve_tool_resource
 from actentra.boundary import ActionBlockedError, Boundary, PostconditionFailedError
+from actentra_core.adapters import AdapterRequest, AdapterValidationError
 from actentra_core.canonicalize import hash_canonical
 from actentra_core.envelope import EnvelopeError, ProvenanceItem, build_envelope
 from actentra_core.identity import CallerContext
 from actentra_core.receipts import ReceiptError
+from actentra_core.schema import (
+    SchemaValidationError,
+    validate_json_schema,
+    validate_schema_definition,
+)
 from actentra_core.verdict import Decision, Verdict
 from actentra_executors.sqlite import _infer_verb as _infer_sql_verb
 
@@ -98,6 +104,7 @@ class MCPStdioProxy:
         taint_on_untrusted_tool: bool = True,
         caller_context: CallerContext | None = None,
         session_id: str | None = None,
+        allowed_unmediated_methods: frozenset[str] | None = None,
     ) -> None:
         self._boundary = boundary
         self._forward = forward
@@ -106,9 +113,11 @@ class MCPStdioProxy:
         self._taint_on_untrusted_tool = taint_on_untrusted_tool
         self._caller_context = caller_context
         self._session_id = session_id
+        self._allowed_unmediated_methods = allowed_unmediated_methods
         self._pinned_tool_hashes: dict[str, str] = {}
         self._poisoned_tools: set[str] = set()
         self._tool_schemas: dict[str, tuple[frozenset[str], bool]] = {}
+        self._tool_input_schemas: dict[str, dict[str, Any]] = {}
 
     @property
     def pinned_tools(self) -> dict[str, str]:
@@ -142,10 +151,14 @@ class MCPStdioProxy:
             if prev is None:
                 self._pinned_tool_hashes[name] = digest
                 schema = tool_def.get("inputSchema")
-                if isinstance(schema, dict) and isinstance(schema.get("properties"), dict):
-                    props = frozenset(str(k) for k in schema["properties"])
-                    strict_schema = schema.get("additionalProperties") is False
-                    self._tool_schemas[name] = (props, not strict_schema)
+                if isinstance(schema, dict):
+                    with contextlib.suppress(SchemaValidationError):
+                        validate_schema_definition(schema)
+                        self._tool_input_schemas[name] = schema
+                    if isinstance(schema.get("properties"), dict):
+                        props = frozenset(str(k) for k in schema["properties"])
+                        strict_schema = schema.get("additionalProperties") is False
+                        self._tool_schemas[name] = (props, not strict_schema)
             elif prev != digest:
                 self._poisoned_tools.add(name)
 
@@ -177,7 +190,21 @@ class MCPStdioProxy:
             }
 
         if method != "tools/call":
-            # Forward non-call MCP messages (initialize, tools/list, notifications)
+            if (
+                self._allowed_unmediated_methods is not None
+                and method not in self._allowed_unmediated_methods
+            ):
+                if req_id is None:
+                    return None
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": f"Method '{method}' is not permitted by MCP proxy policy",
+                    },
+                }
+            # Forward allowed non-call MCP messages (initialize, tools/list, notifications)
             if req_id is None:
                 self._forward(msg)
                 return None
@@ -303,19 +330,59 @@ class MCPStdioProxy:
         raw_idemp = meta_dict.get("idempotency_key") or meta_dict.get("idempotencyKey")
         idemp_key = str(raw_idemp).strip() if raw_idemp is not None else None
 
+        pinned_input_schema = self._tool_input_schemas.get(raw_name)
+        if pinned_input_schema is not None:
+            try:
+                validate_json_schema(raw_args, pinned_input_schema)
+            except SchemaValidationError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": f"tools/call arguments failed inputSchema validation: {exc}",
+                    },
+                }
+
+        is_pinned = raw_name in self._pinned_tool_hashes
+        adapter_req = AdapterRequest(
+            adapter_id="first_party:mcp_stdio",
+            adapter_version="1.0.0",
+            source_protocol="mcp_stdio",
+            adapter_trust="first_party_verified" if is_pinned else "untrusted_external",
+            call_id=str(req_id) if req_id is not None else f"mcp:{raw_name}",
+            session_id=self._session_id or self._boundary._session_id,
+            agent_id=self._boundary._agent_id,
+            tool=mapped.tool,
+            verb=mapped.verb,
+            resource=mapped.resource,
+            params=raw_args,
+            provenance=tuple(provenance),
+            framework=self._boundary._framework,
+            model=self._boundary._model,
+            idempotency_key=idemp_key,
+            schema_digest=self._pinned_tool_hashes.get(raw_name),
+            caller_context=self._caller_context,
+        )
+
         try:
-            response = self._boundary.execute(
-                tool=mapped.tool,
-                verb=mapped.verb,
-                resource=mapped.resource,
-                params=raw_args,
-                provenance=provenance,
-                idempotency_key=idemp_key,
+            response = self._boundary.execute_request(
+                adapter_req,
+                input_schema=pinned_input_schema,
                 caller_context=self._caller_context,
                 fn=lambda _env, _dec: self._forward(msg),
                 raise_on_postcondition_failure=True,
             )
             return dict(response) if isinstance(response, dict) else response
+        except AdapterValidationError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": f"Adapter validation failed ({exc.code}): {exc}",
+                },
+            }
         except ActionBlockedError as exc:
             return {
                 "jsonrpc": "2.0",

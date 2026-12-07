@@ -1,6 +1,7 @@
 """Actentra Python SDK."""
 
 from actentra.adapters import (
+    AnthropicToolAdapter,
     FunctionCallAdapter,
     LangChainToolWrapper,
     ProtectedTool,
@@ -63,6 +64,7 @@ __version__ = get_version()
 __all__ = [
     "ActentraError",
     "ActionBlockedError",
+    "AnthropicToolAdapter",
     "ApprovalCallback",
     "Boundary",
     "BundledExample",
