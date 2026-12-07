@@ -1,14 +1,15 @@
-"""Linux Tier 1 OS worker sandboxing via user/net/pid/ipc namespaces, Landlock LSM, and rlimits.
+"""Linux Tier 1 OS worker sandboxing via namespaces, Landlock LSM, seccomp, and rlimits.
 
 Note: On non-Linux hosts (e.g. Windows 11), spawning fails closed with
-``SandboxViolationError``. Runtime validation of this backend requires a Linux
-kernel (>= 5.13 for Landlock LSM, unprivileged userns enabled).
+``SandboxViolationError``. Landlock requires Linux kernel >= 5.13. When the host
+restricts unprivileged namespaces, Landlock and seccomp remain mandatory.
 """
 
 from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import os
 import subprocess
 import sys
@@ -30,6 +31,14 @@ _CLONE_NEWUSER = 0x10000000
 _CLONE_NEWPID = 0x20000000
 _CLONE_NEWNET = 0x40000000
 _PR_SET_NO_NEW_PRIVS = 38
+_PR_SET_SECCOMP = 22
+_SECCOMP_MODE_FILTER = 2
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_SECCOMP_RET_ERRNO = 0x00050000
+_BPF_LD_W_ABS = 0x20
+_BPF_JMP_JEQ_K = 0x15
+_BPF_JMP_JSET_K = 0x45
+_BPF_RET_K = 0x06
 
 # Landlock LSM constants (Linux >= 5.13)
 _LANDLOCK_ACCESS_FS_EXECUTE = 1 << 0
@@ -73,12 +82,99 @@ class _LandlockPathBeneathAttr(ctypes.Structure):
     ]
 
 
+class _SockFilter(ctypes.Structure):
+    _fields_ = [
+        ("code", ctypes.c_ushort),
+        ("jt", ctypes.c_ubyte),
+        ("jf", ctypes.c_ubyte),
+        ("k", ctypes.c_uint32),
+    ]
+
+
+class _SockFprog(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(_SockFilter))]
+
+
 def _landlock_syscalls() -> tuple[int, int, int]:
     machine = os.uname().machine.lower() if hasattr(os, "uname") else "x86_64"
     # Linux syscall numbers are identical on x86_64 and aarch64 for Landlock (444, 445, 446)
     if machine in ("x86_64", "amd64", "aarch64", "arm64"):
         return 444, 445, 446
     return 444, 445, 446
+
+
+def _apply_network_seccomp() -> bool:
+    """Block socket syscalls when network namespaces are unavailable."""
+    machine = os.uname().machine.lower() if hasattr(os, "uname") else ""
+    denied_syscalls: tuple[int, ...]
+    if machine in ("x86_64", "amd64"):
+        denied_syscalls = (
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48,
+            49,
+            50,
+            51,
+            52,
+            53,
+            288,
+            299,
+            307,
+            425,
+        )
+    elif machine in ("aarch64", "arm64"):
+        denied_syscalls = (
+            198,
+            199,
+            200,
+            201,
+            202,
+            203,
+            204,
+            205,
+            206,
+            207,
+            208,
+            209,
+            210,
+            211,
+            212,
+            242,
+            243,
+            269,
+            425,
+        )
+    else:
+        return False
+
+    instructions: list[tuple[int, int, int, int]] = [(_BPF_LD_W_ABS, 0, 0, 0)]
+    if machine in ("x86_64", "amd64"):
+        instructions.extend(
+            (
+                (_BPF_JMP_JSET_K, 0, 1, 0x40000000),
+                (_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO | errno.EPERM),
+            )
+        )
+    for syscall_number in denied_syscalls:
+        instructions.extend(
+            (
+                (_BPF_JMP_JEQ_K, 0, 1, syscall_number),
+                (_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO | errno.EPERM),
+            )
+        )
+    instructions.append((_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW))
+    filters = (_SockFilter * len(instructions))(
+        *(_SockFilter(code, jt, jf, value) for code, jt, jf, value in instructions)
+    )
+    program = _SockFprog(len(filters), filters)
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    result = int(libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.byref(program)))
+    return result == 0
 
 
 def _map_user_namespace_ids(uid: int, gid: int) -> None:
@@ -185,7 +281,7 @@ class LinuxSandboxedProcess:
 
 
 class LinuxNamespaceSandbox:
-    """Linux Tier 1 sandbox using namespaces, Landlock LSM, and POSIX rlimits."""
+    """Linux Tier 1 sandbox using namespaces or Landlock/seccomp and POSIX rlimits."""
 
     @property
     def backend_name(self) -> IsolationBackendName:
@@ -236,6 +332,7 @@ class LinuxNamespaceSandbox:
             rw_paths.append(profile.sqlite_db_path.parent)
 
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        status_read_fd, status_write_fd = os.pipe()
 
         def _preexec() -> None:
             # 1. Enter unprivileged user + network + IPC + mount namespaces
@@ -243,9 +340,17 @@ class LinuxNamespaceSandbox:
             if not profile.allow_network:
                 flags |= _CLONE_NEWNET
             uid, gid = os.getuid(), os.getgid()
+            namespace_unavailable = False
             if libc.unshare(flags) != 0:
-                raise OSError(f"unshare({hex(flags)}) failed: errno={ctypes.get_errno()}")
-            _map_user_namespace_ids(uid, gid)
+                unshare_errno = ctypes.get_errno()
+                if unshare_errno in (errno.EACCES, errno.EINVAL, errno.EPERM, errno.ENOSYS):
+                    namespace_unavailable = True
+                else:
+                    raise OSError(
+                        f"unshare({hex(flags)}) failed: errno={unshare_errno}"
+                    )
+            else:
+                _map_user_namespace_ids(uid, gid)
 
             # 2. Enforce POSIX resource limits
             if profile.max_memory_bytes > 0:
@@ -267,6 +372,14 @@ class LinuxNamespaceSandbox:
             # 3. Enforce Landlock LSM FS rules (fails closed if kernel lacks Landlock)
             if not _apply_landlock_rules(ro_paths=tuple(ro_paths), rw_paths=tuple(rw_paths)):
                 raise OSError("Landlock LSM enforcement failed or unsupported by kernel")
+            if (
+                namespace_unavailable
+                and not profile.allow_network
+                and not _apply_network_seccomp()
+            ):
+                raise OSError("Network namespace unavailable and seccomp enforcement failed")
+            os.write(status_write_fd, b"fallback" if namespace_unavailable else b"namespace")
+            os.close(status_write_fd)
 
         try:
             proc: subprocess.Popen[bytes] = subprocess.Popen(  # noqa: S603
@@ -278,12 +391,32 @@ class LinuxNamespaceSandbox:
                 env=env,
                 close_fds=True,
                 preexec_fn=_preexec,
+                pass_fds=(status_write_fd,),
             )
         except OSError as exc:
+            os.close(status_read_fd)
+            os.close(status_write_fd)
             raise SandboxViolationError(f"Linux sandbox spawn failed closed: {exc}") from exc
+        except Exception:
+            os.close(status_read_fd)
+            os.close(status_write_fd)
+            raise
+
+        os.close(status_write_fd)
+        startup_mode = os.read(status_read_fd, 9)
+        os.close(status_read_fd)
+        if startup_mode not in (b"fallback", b"namespace"):
+            proc.kill()
+            proc.wait()
+            raise SandboxViolationError("Linux sandbox setup did not report its isolation mode")
+        namespace_unavailable = startup_mode == b"fallback"
 
         guarantees = IsolationGuarantees(
-            backend="linux_namespace_landlock",
+            backend=(
+                "linux_landlock_seccomp"
+                if namespace_unavailable
+                else "linux_namespace_landlock"
+            ),
             os_enforces_fs_write=True,
             os_enforces_fs_read_control_dir=True,
             os_enforces_fs_read_host=True,
@@ -291,9 +424,12 @@ class LinuxNamespaceSandbox:
             os_enforces_process_limit=True,
             os_enforces_memory_limit=profile.max_memory_bytes > 0,
             os_enforces_handle_isolation=True,
-            os_enforces_ui_isolation=True,
+            os_enforces_ui_isolation=not namespace_unavailable,
             notes=(
-                "Enforces CLONE_NEWUSER|NEWNS|NEWIPC (+NEWNET when network disabled), "
+                "Unprivileged namespaces unavailable; enforces Landlock filesystem rules, "
+                "seccomp network denial when disabled, and POSIX rlimits."
+                if namespace_unavailable
+                else "Enforces CLONE_NEWUSER|NEWNS|NEWIPC (+NEWNET when network disabled), "
                 "Landlock LSM FS restrictions, and POSIX rlimits.",
             ),
         )

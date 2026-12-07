@@ -71,6 +71,7 @@ Every sandbox backend returns an `IsolationGuarantees` descriptor explicitly dec
 | `win32_restricted` | `True` | `True` (when Broker >= Medium IL) | `False` | `False` (executor `ScopedHTTPExecutor`) | `True` (Job Object) | `True` (Job Object) | `True` (`HANDLE_LIST`) | `True` (`CREATE_NO_WINDOW`) |
 | `win32_appcontainer` | `True` | `True` | `True` | `True` (0 network capabilities) | `True` (Job Object) | `True` (Job Object) | `True` (`HANDLE_LIST`) | `True` (`CREATE_NO_WINDOW`) |
 | `linux_namespace_landlock` | `True` | `True` | `True` | `not profile.allow_network` (`CLONE_NEWNET`) | `True` (`RLIMIT_NPROC`) | `True` (`RLIMIT_AS`) | `True` (`close_fds=True`) | `True` |
+| `linux_landlock_seccomp` | `True` | `True` | `True` | `not profile.allow_network` (seccomp) | `True` (`RLIMIT_NPROC`) | `True` (`RLIMIT_AS`) | `True` (`close_fds=True`) | `False` |
 | `macos_seatbelt` | `True` | `True` (explicit control-directory deny rule) | `True` | `not profile.allow_network` (deny-by-default) | `False` | `False` | `True` (`close_fds=True`) | `False` |
 
 ### 4.1 Tier 1: Windows 11 (`win32_sandbox.py`)
@@ -90,7 +91,8 @@ Every sandbox backend returns an `IsolationGuarantees` descriptor explicitly dec
 
 - **`LinuxNamespaceSandbox`**:
   - Fails closed with `SandboxViolationError` on non-Linux hosts (`sys.platform != "linux"`).
-  - On Linux, applies `unshare(CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWNS | (CLONE_NEWNET if not allow_network))`, maps namespace root only to the launching UID/GID, grants read access to the configured Python import paths, then applies POSIX `rlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`), `PR_SET_NO_NEW_PRIVS`, and Landlock LSM path rules (`landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self`).
+  - On Linux hosts allowing unprivileged namespaces, applies `unshare(CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWNS | (CLONE_NEWNET if not allow_network))`, maps namespace root only to the launching UID/GID, grants read access to the configured Python import paths, then applies POSIX `rlimit` and Landlock LSM path rules.
+  - When the host restricts unprivileged namespaces (such as Ubuntu runners with AppArmor user-namespace restrictions), it still fails closed unless Landlock filesystem rules succeed; network-disabled workers additionally receive a seccomp filter denying socket syscalls. This fallback does not claim namespace-based UI isolation.
 
 ### 4.3 Tier 1: macOS (`macos_sandbox.py`)
 

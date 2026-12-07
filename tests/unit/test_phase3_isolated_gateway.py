@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -952,6 +953,25 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
     host_secret.write_text("not-for-worker", encoding="utf-8")
     outside_write = tmp_path / "host-write.txt"
     workspace_write = workspace / "worker-write.txt"
+    baseline_profile = temp_dir / "baseline.sb"
+    baseline_profile.write_text("(version 1)\n(allow default)\n", encoding="utf-8")
+    baseline = subprocess.run(  # noqa: S603
+        [
+            "/usr/bin/sandbox-exec",
+            "-f",
+            str(baseline_profile),
+            sys.executable,
+            "-c",
+            "print('sandbox-baseline-ok')",
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert baseline.returncode == 0, (
+        f"baseline sandbox exited {baseline.returncode}; "
+        f"stdout={baseline.stdout!r}; stderr={baseline.stderr!r}"
+    )
     command = [
         sys.executable,
         "-c",

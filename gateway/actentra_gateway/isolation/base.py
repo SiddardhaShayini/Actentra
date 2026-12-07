@@ -10,6 +10,7 @@ IsolationBackendName = Literal[
     "win32_restricted",
     "win32_appcontainer",
     "linux_namespace_landlock",
+    "linux_landlock_seccomp",
     "macos_seatbelt",
     "tier2_microvm",
 ]
