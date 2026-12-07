@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -897,6 +898,61 @@ def test_linux_user_namespace_maps_root_to_the_launching_user(
     ]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sandbox enforcement test")
+def test_linux_sandbox_denies_network_without_network_capability(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    temp_dir = tmp_path / "worker-temp"
+    temp_dir.mkdir()
+    control_dir = tmp_path / "control"
+    control_dir.mkdir()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+
+    command = [
+        sys.executable,
+        "-c",
+        "\n".join(
+            [
+                "import socket",
+                "try:",
+                "    socket.create_connection("
+                f"('127.0.0.1', {listener.getsockname()[1]}), timeout=1"
+                ")",
+                "except OSError:",
+                "    print('network-blocked')",
+                "else:",
+                "    print('network-allowed')",
+            ]
+        ),
+    ]
+    try:
+        sandbox_proc = LinuxNamespaceSandbox().spawn(
+            command,
+            profile=WorkerCapabilityProfile(
+                worker_id="linux-network-boundary",
+                allowed_tools=("fs.read",),
+                workspace_root=workspace,
+                control_dir=control_dir,
+                temp_dir=temp_dir,
+            ),
+            env=dict(os.environ),
+            cwd=workspace,
+        )
+        try:
+            return_code = sandbox_proc.wait(timeout=10.0)
+            stdout = sandbox_proc.stdout.read().decode("utf-8")
+            stderr = sandbox_proc.stderr.read().decode("utf-8")
+            assert return_code == 0, f"worker exited {return_code}; stderr={stderr!r}"
+            assert stdout.strip() == "network-blocked"
+            assert sandbox_proc.guarantees.os_enforces_network
+        finally:
+            sandbox_proc.cleanup()
+    finally:
+        listener.close()
+
+
 def test_macos_seatbelt_profile_limits_worker_access(tmp_path: Path) -> None:
     from actentra_gateway.isolation.macos_sandbox import (
         _build_seatbelt_profile,
@@ -971,6 +1027,46 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
     assert baseline.returncode == 0, (
         f"baseline sandbox exited {baseline.returncode}; "
         f"stdout={baseline.stdout!r}; stderr={baseline.stderr!r}"
+    )
+    relaxed_profile = temp_dir / "relaxed.sb"
+    relaxed_profile.write_text(
+        "\n".join(
+            [
+                "(version 1)",
+                "(deny default)",
+                f"(allow process-exec (literal \"{Path(sys.executable).resolve()}\"))",
+                "(allow sysctl-read)",
+                "(allow file-read-metadata)",
+                "(allow signal (target same-sandbox))",
+                "(allow process-info* (target same-sandbox))",
+                '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))',
+                '(allow mach-lookup (global-name "com.apple.mDNSResponder"))',
+                '(allow file-read* (subpath "/"))',
+                '(allow file-map-executable (subpath "/"))',
+                f'(allow file-write* (subpath "{workspace.resolve()}") '
+                f'(subpath "{temp_dir.resolve()}"))',
+                f'(deny file-read* file-write* (subpath "{(tmp_path / "control").resolve()}"))',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    relaxed = subprocess.run(  # noqa: S603
+        [
+            "/usr/bin/sandbox-exec",
+            "-f",
+            str(relaxed_profile),
+            sys.executable,
+            "-c",
+            "print('sandbox-relaxed-ok')",
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    print(
+        f"relaxed sandbox exited {relaxed.returncode}; "
+        f"stdout={relaxed.stdout!r}; stderr={relaxed.stderr!r}"
     )
     command = [
         sys.executable,

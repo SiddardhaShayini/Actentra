@@ -36,8 +36,8 @@ _SECCOMP_MODE_FILTER = 2
 _SECCOMP_RET_ALLOW = 0x7FFF0000
 _SECCOMP_RET_ERRNO = 0x00050000
 _BPF_LD_W_ABS = 0x20
-_BPF_JMP_JEQ_K = 0x15
 _BPF_JMP_JSET_K = 0x45
+_BPF_JMP_JEQ_K = 0x15
 _BPF_RET_K = 0x06
 
 # Landlock LSM constants (Linux >= 5.13)
@@ -152,7 +152,17 @@ def _apply_network_seccomp() -> bool:
     else:
         return False
 
-    instructions: list[tuple[int, int, int, int]] = [(_BPF_LD_W_ABS, 0, 0, 0)]
+    audit_arch = (
+        0xC000003E
+        if machine in ("x86_64", "amd64")
+        else 0xC00000B7
+    )
+    instructions: list[tuple[int, int, int, int]] = [
+        (_BPF_LD_W_ABS, 0, 0, 4),
+        (_BPF_JMP_JEQ_K, 1, 0, audit_arch),
+        (_BPF_RET_K, 0, 0, _SECCOMP_RET_ERRNO | errno.EPERM),
+        (_BPF_LD_W_ABS, 0, 0, 0),
+    ]
     if machine in ("x86_64", "amd64"):
         instructions.extend(
             (
@@ -335,51 +345,71 @@ class LinuxNamespaceSandbox:
         status_read_fd, status_write_fd = os.pipe()
 
         def _preexec() -> None:
-            # 1. Enter unprivileged user + network + IPC + mount namespaces
-            flags = _CLONE_NEWUSER | _CLONE_NEWIPC | _CLONE_NEWNS
-            if not profile.allow_network:
-                flags |= _CLONE_NEWNET
-            uid, gid = os.getuid(), os.getgid()
-            namespace_unavailable = False
-            if libc.unshare(flags) != 0:
-                unshare_errno = ctypes.get_errno()
-                if unshare_errno in (errno.EACCES, errno.EINVAL, errno.EPERM, errno.ENOSYS):
-                    namespace_unavailable = True
+            stage = "namespace_setup"
+            try:
+                flags = _CLONE_NEWUSER | _CLONE_NEWIPC | _CLONE_NEWNS
+                if not profile.allow_network:
+                    flags |= _CLONE_NEWNET
+                uid, gid = os.getuid(), os.getgid()
+                namespace_unavailable = False
+                if libc.unshare(flags) != 0:
+                    unshare_errno = ctypes.get_errno()
+                    if unshare_errno in (
+                        errno.EACCES,
+                        errno.EINVAL,
+                        errno.EPERM,
+                        errno.ENOSYS,
+                    ):
+                        namespace_unavailable = True
+                    else:
+                        raise OSError(
+                            f"unshare({hex(flags)}) failed: errno={unshare_errno}"
+                        )
                 else:
-                    raise OSError(
-                        f"unshare({hex(flags)}) failed: errno={unshare_errno}"
+                    _map_user_namespace_ids(uid, gid)
+
+                stage = "resource_limits"
+                if profile.max_memory_bytes > 0:
+                    resource.setrlimit(
+                        resource.RLIMIT_AS,
+                        (profile.max_memory_bytes, profile.max_memory_bytes),
                     )
-            else:
-                _map_user_namespace_ids(uid, gid)
+                if profile.timeout_seconds > 0:
+                    cpu_lim = max(1, int(profile.timeout_seconds) + 1)
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+                if profile.max_processes > 0 and hasattr(resource, "RLIMIT_NPROC"):
+                    resource.setrlimit(
+                        resource.RLIMIT_NPROC,
+                        (profile.max_processes, profile.max_processes),
+                    )
+                if profile.max_disk_bytes > 0:
+                    resource.setrlimit(
+                        resource.RLIMIT_FSIZE,
+                        (profile.max_disk_bytes, profile.max_disk_bytes),
+                    )
 
-            # 2. Enforce POSIX resource limits
-            if profile.max_memory_bytes > 0:
-                resource.setrlimit(
-                    resource.RLIMIT_AS, (profile.max_memory_bytes, profile.max_memory_bytes)
+                stage = "landlock"
+                if not _apply_landlock_rules(ro_paths=tuple(ro_paths), rw_paths=tuple(rw_paths)):
+                    raise OSError("Landlock LSM enforcement failed or unsupported by kernel")
+                if (
+                    namespace_unavailable
+                    and not profile.allow_network
+                    and not _apply_network_seccomp()
+                ):
+                    stage = "seccomp"
+                    raise OSError(
+                        "Network namespace unavailable and seccomp enforcement failed"
+                    )
+                os.write(
+                    status_write_fd,
+                    b"fallback" if namespace_unavailable else b"namespace",
                 )
-            if profile.timeout_seconds > 0:
-                cpu_lim = max(1, int(profile.timeout_seconds) + 1)
-                resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
-            if profile.max_processes > 0 and hasattr(resource, "RLIMIT_NPROC"):
-                resource.setrlimit(
-                    resource.RLIMIT_NPROC, (profile.max_processes, profile.max_processes)
-                )
-            if profile.max_disk_bytes > 0:
-                resource.setrlimit(
-                    resource.RLIMIT_FSIZE, (profile.max_disk_bytes, profile.max_disk_bytes)
-                )
-
-            # 3. Enforce Landlock LSM FS rules (fails closed if kernel lacks Landlock)
-            if not _apply_landlock_rules(ro_paths=tuple(ro_paths), rw_paths=tuple(rw_paths)):
-                raise OSError("Landlock LSM enforcement failed or unsupported by kernel")
-            if (
-                namespace_unavailable
-                and not profile.allow_network
-                and not _apply_network_seccomp()
-            ):
-                raise OSError("Network namespace unavailable and seccomp enforcement failed")
-            os.write(status_write_fd, b"fallback" if namespace_unavailable else b"namespace")
-            os.close(status_write_fd)
+                os.close(status_write_fd)
+            except Exception as exc:
+                error = f"error:{stage}:{type(exc).__name__}:{getattr(exc, 'errno', '')}"
+                with contextlib.suppress(OSError):
+                    os.write(status_write_fd, error.encode("ascii", errors="replace")[:256])
+                raise
 
         try:
             proc: subprocess.Popen[bytes] = subprocess.Popen(  # noqa: S603
@@ -393,13 +423,18 @@ class LinuxNamespaceSandbox:
                 preexec_fn=_preexec,
                 pass_fds=(status_write_fd,),
             )
-        except OSError as exc:
-            os.close(status_read_fd)
+        except Exception as exc:
             os.close(status_write_fd)
-            raise SandboxViolationError(f"Linux sandbox spawn failed closed: {exc}") from exc
-        except Exception:
+            setup_error = os.read(status_read_fd, 256).decode("ascii", errors="replace")
             os.close(status_read_fd)
-            os.close(status_write_fd)
+            if setup_error.startswith("error:"):
+                raise SandboxViolationError(
+                    f"Linux sandbox setup failed closed ({setup_error})"
+                ) from exc
+            if isinstance(exc, OSError):
+                raise SandboxViolationError(
+                    f"Linux sandbox spawn failed closed: {exc}"
+                ) from exc
             raise
 
         os.close(status_write_fd)

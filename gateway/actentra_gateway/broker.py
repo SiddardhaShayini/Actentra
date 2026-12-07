@@ -531,7 +531,13 @@ class ExecutionBroker:
                     expected_claim_id=claim.claim_id,
                     expected_canonical_hash=envelope.canonical_hash,
                 )
-            except (TimeoutError, IPCError, IPCAuthError, IPCValidationError) as exc:
+            except (
+                TimeoutError,
+                IPCError,
+                IPCAuthError,
+                IPCValidationError,
+                BrokenPipeError,
+            ) as exc:
                 # Worker crashed, timed out, or returned tampered/invalid IPC AFTER dispatch:
                 # outcome is UNKNOWN (never falsely claim failure or success!).
                 sandbox_proc.terminate_tree()
