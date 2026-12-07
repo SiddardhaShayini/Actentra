@@ -197,6 +197,67 @@ def _map_user_namespace_ids(uid: int, gid: int) -> None:
         gid_map.write(f"0 {gid} 1")
 
 
+def _probe_user_namespace(flags: int, uid: int, gid: int) -> bool:
+    """Check namespace creation and ID mapping in a disposable child process."""
+    probe_script = """
+import ctypes
+import errno
+import os
+import sys
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+flags, uid, gid = map(int, sys.argv[1:])
+failure = None
+if libc.unshare(flags) != 0:
+    failure = ctypes.get_errno()
+else:
+    try:
+        with open("/proc/self/setgroups", "w", encoding="ascii") as stream:
+            stream.write("deny")
+        with open("/proc/self/uid_map", "w", encoding="ascii") as stream:
+            stream.write(f"0 {uid} 1")
+        with open("/proc/self/gid_map", "w", encoding="ascii") as stream:
+            stream.write(f"0 {gid} 1")
+    except OSError as exc:
+        failure = exc.errno
+
+if failure is None:
+    print("available")
+elif failure in (errno.EACCES, errno.EINVAL, errno.EPERM, errno.ENOSYS):
+    print(f"unavailable:{failure}")
+else:
+    print(f"error:{failure}")
+"""
+    try:
+        result = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-c",
+                probe_script,
+                str(flags),
+                str(uid),
+                str(gid),
+            ],
+            capture_output=True,
+            check=False,
+            env={"PATH": os.environ.get("PATH", "")},
+            text=True,
+            timeout=10.0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SandboxViolationError("Linux user namespace capability probe timed out") from exc
+
+    output = result.stdout.strip()
+    if result.returncode == 0 and output == "available":
+        return True
+    if result.returncode == 0 and output.startswith("unavailable:"):
+        return False
+    raise SandboxViolationError(
+        f"Linux user namespace capability probe failed: "
+        f"{output or result.stderr.strip() or result.returncode}"
+    )
+
+
 def _apply_landlock_rules(
     *,
     ro_paths: tuple[Path, ...],
@@ -342,31 +403,22 @@ class LinuxNamespaceSandbox:
             rw_paths.append(profile.sqlite_db_path.parent)
 
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        flags = _CLONE_NEWUSER | _CLONE_NEWIPC | _CLONE_NEWNS
+        if not profile.allow_network:
+            flags |= _CLONE_NEWNET
+        namespace_available = _probe_user_namespace(flags, os.getuid(), os.getgid())
         status_read_fd, status_write_fd = os.pipe()
 
         def _preexec() -> None:
             stage = "namespace_setup"
             try:
-                flags = _CLONE_NEWUSER | _CLONE_NEWIPC | _CLONE_NEWNS
-                if not profile.allow_network:
-                    flags |= _CLONE_NEWNET
-                uid, gid = os.getuid(), os.getgid()
-                namespace_unavailable = False
-                if libc.unshare(flags) != 0:
-                    unshare_errno = ctypes.get_errno()
-                    if unshare_errno in (
-                        errno.EACCES,
-                        errno.EINVAL,
-                        errno.EPERM,
-                        errno.ENOSYS,
-                    ):
-                        namespace_unavailable = True
-                    else:
+                namespace_unavailable = not namespace_available
+                if namespace_available:
+                    if libc.unshare(flags) != 0:
                         raise OSError(
-                            f"unshare({hex(flags)}) failed: errno={unshare_errno}"
+                            f"unshare({hex(flags)}) failed: errno={ctypes.get_errno()}"
                         )
-                else:
-                    _map_user_namespace_ids(uid, gid)
+                    _map_user_namespace_ids(os.getuid(), os.getgid())
 
                 stage = "resource_limits"
                 if profile.max_memory_bytes > 0:

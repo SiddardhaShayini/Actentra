@@ -1028,13 +1028,21 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
         f"baseline sandbox exited {baseline.returncode}; "
         f"stdout={baseline.stdout!r}; stderr={baseline.stderr!r}"
     )
+    process_exec_paths = [Path(sys.executable).resolve()]
+    framework_python = (
+        Path(sys.prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    )
+    if framework_python.is_file():
+        process_exec_paths.append(framework_python.resolve())
     relaxed_profile = temp_dir / "relaxed.sb"
     relaxed_profile.write_text(
         "\n".join(
             [
                 "(version 1)",
                 "(deny default)",
-                f"(allow process-exec (literal \"{Path(sys.executable).resolve()}\"))",
+                "(allow process-exec "
+                + " ".join(f'(literal "{path}")' for path in process_exec_paths)
+                + ")",
                 "(allow sysctl-read)",
                 "(allow file-read-metadata)",
                 "(allow signal (target same-sandbox))",

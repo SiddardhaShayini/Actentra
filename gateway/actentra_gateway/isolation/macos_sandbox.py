@@ -37,6 +37,13 @@ def _build_seatbelt_profile(
     cwd: Path,
     pythonpath: str = "",
 ) -> str:
+    process_executables = [_resolved_path(executable)]
+    framework_python = (
+        Path(sys.prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    )
+    if framework_python.is_file():
+        process_executables.append(_resolved_path(framework_python))
+
     executable_paths = [
         Path("/System"),
         Path("/usr"),
@@ -81,8 +88,10 @@ def _build_seatbelt_profile(
         "(version 1)",
         "(deny default)",
         "(allow process-exec "
-        f"(literal {_sbpl_literal(str(_resolved_path(executable)))})"
-        ")",
+        + " ".join(
+            f"(literal {_sbpl_literal(str(path))})" for path in dict.fromkeys(process_executables)
+        )
+        + ")",
         "(allow sysctl-read)",
         "(allow file-read-metadata)",
         "(allow signal (target same-sandbox))",
