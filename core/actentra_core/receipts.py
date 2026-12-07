@@ -46,6 +46,7 @@ from actentra_core.envelope import (
     ActionEnvelope,
     ActionSpec,
     compute_action_hash,
+    compute_approval_context_hash,
     utc_now_iso,
 )
 from actentra_core.evidence import EvidenceRecord, EvidenceTier
@@ -148,6 +149,7 @@ class PendingApprovalRecord:
     status: PendingApprovalStatus
     resolution_ts: str | None = None
     approver_id: str | None = None
+    approval_context_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -375,12 +377,15 @@ class ReceiptStore:
                         status IN ('pending', 'approved', 'rejected', 'expired', 'consumed')
                     ),
                     resolution_ts TEXT,
-                    approver_id TEXT
+                    approver_id TEXT,
+                    approval_context_hash TEXT
                 );
                 """
             )
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ALTER TABLE pending_approvals ADD COLUMN approver_id TEXT;")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("ALTER TABLE pending_approvals ADD COLUMN approval_context_hash TEXT;")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_approvals(status);"
             )
@@ -1075,7 +1080,7 @@ class ReceiptStore:
         evidence_status: str | None = None,
         observation: ObservationRecord | None = None,
     ) -> ReceiptRecord:
-        """Append an immutable post-execution outcome record (success, failure, or unknown)."""
+        """Append an immutable outcome record (success, failure, unknown, or blocked)."""
         if status not in _VALID_OUTCOMES:
             raise ReceiptError(f"Invalid outcome status: {status!r}")
         safe_error = error[:1000] if error is not None else None
@@ -1577,6 +1582,10 @@ class ReceiptStore:
         expires_at = now + ttl_seconds
         risk_json = canonicalize_json(list(decision.risk_tags))
         params_json = canonicalize_json(envelope.action.params)
+        approval_ctx_hash = compute_approval_context_hash(
+            envelope=envelope,
+            policy_version=decision.policy_version,
+        )
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
@@ -1585,8 +1594,8 @@ class ReceiptStore:
                 INSERT OR REPLACE INTO pending_approvals (
                     crossing_id, session_id, canonical_hash, tool, verb,
                     resource, risk_tags_json, reason, params_json, ts,
-                    expires_at, status, resolution_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL);
+                    expires_at, status, resolution_ts, approval_context_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?);
                 """,
                 (
                     envelope.crossing_id,
@@ -1600,6 +1609,7 @@ class ReceiptStore:
                     params_json,
                     envelope.ts,
                     expires_at,
+                    approval_ctx_hash,
                 ),
             )
             conn.execute("COMMIT;")
@@ -1624,6 +1634,7 @@ class ReceiptStore:
             expires_at=expires_at,
             status="pending",
             resolution_ts=None,
+            approval_context_hash=approval_ctx_hash,
         )
 
     def cleanup_expired_approvals(self) -> int:
@@ -1665,7 +1676,8 @@ class ReceiptStore:
                 cur = conn.execute(
                     "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
                     "resource, risk_tags_json, reason, params_json, ts, expires_at, "
-                    "status, resolution_ts, approver_id FROM pending_approvals "
+                    "status, resolution_ts, approver_id, approval_context_hash "
+                    "FROM pending_approvals "
                     "WHERE status = ? ORDER BY expires_at ASC LIMIT ?;",
                     (status, limit),
                 )
@@ -1673,7 +1685,8 @@ class ReceiptStore:
                 cur = conn.execute(
                     "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
                     "resource, risk_tags_json, reason, params_json, ts, expires_at, "
-                    "status, resolution_ts, approver_id FROM pending_approvals "
+                    "status, resolution_ts, approver_id, approval_context_hash "
+                    "FROM pending_approvals "
                     "ORDER BY ts DESC LIMIT ?;",
                     (limit,),
                 )
@@ -1703,6 +1716,9 @@ class ReceiptStore:
                     status=str(r[11]),  # type: ignore[arg-type]
                     resolution_ts=str(r[12]) if r[12] is not None else None,
                     approver_id=str(r[13]) if len(r) > 13 and r[13] is not None else None,
+                    approval_context_hash=(
+                        str(r[14]) if len(r) > 14 and r[14] is not None else None
+                    ),
                 )
             )
         return out
@@ -1715,7 +1731,8 @@ class ReceiptStore:
             cur = conn.execute(
                 "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
                 "resource, risk_tags_json, reason, params_json, ts, expires_at, "
-                "status, resolution_ts, approver_id FROM pending_approvals "
+                "status, resolution_ts, approver_id, approval_context_hash "
+                "FROM pending_approvals "
                 "WHERE crossing_id = ?;",
                 (crossing_id,),
             )
@@ -1739,6 +1756,9 @@ class ReceiptStore:
                 status=str(r[11]),  # type: ignore[arg-type]
                 resolution_ts=str(r[12]) if r[12] is not None else None,
                 approver_id=str(r[13]) if len(r) > 13 and r[13] is not None else None,
+                approval_context_hash=(
+                    str(r[14]) if len(r) > 14 and r[14] is not None else None
+                ),
             )
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to get pending approval: {exc}") from exc

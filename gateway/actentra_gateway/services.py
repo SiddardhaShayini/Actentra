@@ -59,6 +59,7 @@ from actentra_core.envelope import (
     ProvenanceItem,
     build_envelope,
     compute_action_hash,
+    compute_approval_context_hash,
 )
 from actentra_core.evidence import (
     EvidenceTier,
@@ -245,7 +246,23 @@ class AppServices:
     ) -> None:
         """Validate caller has at least one of the required scopes or is a trusted operator."""
         if caller_context is None:
+            if self.security_profile in (
+                SecurityProfile.CONTROLLED_PILOT,
+                SecurityProfile.EXTERNAL_PRODUCTION,
+            ):
+                raise IdentitySecurityError(
+                    f"Security profile '{self.security_profile.value}' requires an "
+                    "authenticated CallerContext"
+                )
             return
+        if self.security_profile in (
+            SecurityProfile.CONTROLLED_PILOT,
+            SecurityProfile.EXTERNAL_PRODUCTION,
+        ) and not caller_context.authenticated:
+            raise IdentitySecurityError(
+                f"Security profile '{self.security_profile.value}' requires an "
+                "authenticated CallerContext"
+            )
         self._validate_caller_context(caller_context)
         if caller_context.is_trusted_operator:
             return
@@ -343,6 +360,21 @@ class AppServices:
                 if isinstance(p, dict) and p.get("trust") == "trusted":
                     claimed_trust = "trusted"
                     break
+
+        if self.security_profile in (
+            SecurityProfile.CONTROLLED_PILOT,
+            SecurityProfile.EXTERNAL_PRODUCTION,
+        ) and (caller_context is None or not caller_context.authenticated):
+            return {
+                "verdict": Verdict.DENY.value,
+                "error": (
+                    f"Security profile '{self.security_profile.value}' requires an "
+                    "authenticated CallerContext"
+                ),
+                "code": "unauthenticated_principal",
+                "rule_id": "identity:unauthenticated-caller",
+                "risk_tags": [],
+            }
 
         if caller_context is not None:
             try:
@@ -660,25 +692,45 @@ class AppServices:
                         envelope, decision, executor, caller_context=caller_context
                     )
                     resp["executed"] = True
-                    resp["outcome"] = {"status": "success", "result": exec_result}
-                except ActionBlockedError as exc:
-                    # _dispatch_and_record raises ActionBlockedError for postcondition
-                    # failures and unknown outcomes; these are NOT generic executor failures.
-                    resp["executed"] = True  # execution occurred; verification failed
-                    outcome_status = (
-                        "unknown"
-                        if exc.decision.rule_id.startswith("kernel:postcondition-")
-                        and "refuted" not in exc.decision.rule_id
-                        else "failure"
+                    res_status = (
+                        exec_result.get("outcome_status")
+                        if isinstance(exec_result, dict)
+                        and exec_result.get("outcome_status") in ("success", "failure", "unknown")
+                        else "success"
                     )
+                    resp["outcome"] = {"status": res_status, "result": exec_result}
+                except ActionBlockedError as exc:
+                    # Distinguish pre-dispatch blocks from post-dispatch postcondition outcomes.
+                    pre_dispatch_rules = frozenset(
+                        {
+                            "kernel:claim-issuance-failed",
+                            "kernel:hash-mismatch",
+                            "kernel:postcondition-invalid",
+                        }
+                    )
+                    if exc.decision.rule_id in pre_dispatch_rules:
+                        resp["executed"] = False
+                        outcome_status = "blocked"
+                    else:
+                        resp["executed"] = True  # execution occurred; verification failed
+                        outcome_status = (
+                            "unknown"
+                            if exc.decision.rule_id.startswith("kernel:postcondition-")
+                            and "refuted" not in exc.decision.rule_id
+                            else "failure"
+                        )
                     resp["outcome"] = {
                         "status": outcome_status,
                         "error": exc.decision.reason,
                         "rule_id": exc.decision.rule_id,
                     }
                 except Exception as exc:
-                    resp["executed"] = False
-                    resp["outcome"] = {"status": "failure", "error": type(exc).__name__}
+                    if getattr(exc, "is_indeterminate_outcome", False) is True:
+                        resp["executed"] = True
+                        resp["outcome"] = {"status": "unknown", "error": type(exc).__name__}
+                    else:
+                        resp["executed"] = False
+                        resp["outcome"] = {"status": "failure", "error": type(exc).__name__}
             else:
                 resp["executed"] = False
                 resp["outcome"] = {
@@ -827,7 +879,7 @@ class AppServices:
                     reason="claim_issued",
                 )
 
-        # --- Issue durable execution claim (matches SDK Boundary.execute() invariant) ---
+        # --- Issue durable execution claim (fail-closed; no executor dispatch on failure) ---
         appr_or_war = (
             f"approval:{envelope.crossing_id}"
             if decision.rule_id.endswith(":approved")
@@ -841,10 +893,58 @@ class AppServices:
                 canonical_hash=envelope.canonical_hash,
                 approval_or_warrant_id=appr_or_war,
             )
-        except Exception:
-            # If claim issuance fails (e.g. duplicate), fall back to no-claim for
-            # backwards-compat with approved-crossing path that may already hold a claim.
-            claim = None
+            if (
+                claim is None
+                or claim.status != "issued"
+                or claim.crossing_id != envelope.crossing_id
+                or claim.canonical_hash != envelope.canonical_hash
+                or claim.is_expired()
+            ):
+                raise ExecutionClaimError(
+                    f"Issued execution claim is invalid or unusable for crossing "
+                    f"'{envelope.crossing_id}'"
+                )
+        except Exception as exc:
+            err_label = f"Execution claim issuance failed ({type(exc).__name__})"
+            if self.boundary.secrets_broker is not None:
+                err_label = self.boundary.secrets_broker.redact(err_label)
+            with contextlib.suppress(Exception):
+                self.boundary.receipt_store.record_outcome(
+                    crossing_id=envelope.crossing_id,
+                    session_id=envelope.session_id,
+                    canonical_hash=envelope.canonical_hash,
+                    policy_version=decision.policy_version,
+                    status="failure",
+                    error=err_label,
+                    reason="execution_claim_failed",
+                    evidence_status="locally_observed",
+                )
+            with contextlib.suppress(Exception):
+                self.boundary.receipt_store.transition_action_state(
+                    envelope.crossing_id,
+                    "failed",
+                    actor_id="kernel",
+                    reason="execution_claim_failed",
+                )
+            if envelope.action.idempotency_key:
+                with contextlib.suppress(Exception):
+                    self.boundary.receipt_store.finalize_idempotency_key(
+                        idempotency_key=envelope.action.idempotency_key,
+                        principal_id=effective_principal,
+                        crossing_id=envelope.crossing_id,
+                        status="failed",
+                        response={"error": "execution_claim_failed"},
+                    )
+            raise ActionBlockedError(
+                Decision(
+                    verdict=Verdict.HOLD,
+                    rule_id="kernel:claim-issuance-failed",
+                    reason=f"{err_label}; execution blocked before dispatch",
+                    policy_version=decision.policy_version,
+                    canonical_hash=envelope.canonical_hash,
+                ),
+                envelope.crossing_id,
+            ) from exc
 
         # Phase 7: Transition to EXECUTING
         self.boundary.receipt_store.transition_action_state(
@@ -862,40 +962,66 @@ class AppServices:
             err_label = type(exc).__name__
             if self.boundary.secrets_broker is not None:
                 err_label = self.boundary.secrets_broker.redact(err_label)
-            if claim is not None:
-                with contextlib.suppress(Exception):
-                    self.boundary.receipt_store.consume_execution_claim(
-                        claim.claim_id,
-                        executor_principal_id=effective_principal,
-                        crossing_id=envelope.crossing_id,
-                        canonical_hash=envelope.canonical_hash,
-                        approval_or_warrant_id=claim.approval_or_warrant_id,
-                        verification_status="error",
-                    )
-            self.boundary.receipt_store.record_outcome(
-                crossing_id=envelope.crossing_id,
-                session_id=envelope.session_id,
-                canonical_hash=envelope.canonical_hash,
-                policy_version=decision.policy_version,
-                status="failure",
-                error=err_label,
-                evidence_status="locally_observed",
-            )
-            self.boundary.receipt_store.transition_action_state(
-                envelope.crossing_id,
-                "failed",
-                actor_id=effective_principal,
-                reason=err_label,
-            )
-            if envelope.action.idempotency_key:
-                self.boundary.receipt_store.finalize_idempotency_key(
-                    idempotency_key=envelope.action.idempotency_key,
-                    principal_id=effective_principal,
+            is_indeterminate = getattr(exc, "is_indeterminate_outcome", False) is True
+            with contextlib.suppress(Exception):
+                self.boundary.receipt_store.consume_execution_claim(
+                    claim.claim_id,
+                    executor_principal_id=effective_principal,
                     crossing_id=envelope.crossing_id,
-                    status="failed",
-                    response={"error": err_label},
+                    canonical_hash=envelope.canonical_hash,
+                    approval_or_warrant_id=claim.approval_or_warrant_id,
+                    verification_status="unknown" if is_indeterminate else "error",
                 )
-            get_global_metrics().increment("executions_failed")
+            if is_indeterminate:
+                self.boundary.receipt_store.record_outcome(
+                    crossing_id=envelope.crossing_id,
+                    session_id=envelope.session_id,
+                    canonical_hash=envelope.canonical_hash,
+                    policy_version=decision.policy_version,
+                    status="unknown",
+                    error=err_label,
+                    reason="indeterminate_remote_outcome",
+                    evidence_status="unknown",
+                )
+                self.boundary.receipt_store.transition_action_state(
+                    envelope.crossing_id,
+                    "unknown",
+                    actor_id=effective_principal,
+                    reason=err_label,
+                )
+                if envelope.action.idempotency_key:
+                    self.boundary.receipt_store.finalize_idempotency_key(
+                        idempotency_key=envelope.action.idempotency_key,
+                        principal_id=effective_principal,
+                        crossing_id=envelope.crossing_id,
+                        status="reconciliation_required",
+                        response={"error": err_label, "status": "unknown"},
+                    )
+            else:
+                self.boundary.receipt_store.record_outcome(
+                    crossing_id=envelope.crossing_id,
+                    session_id=envelope.session_id,
+                    canonical_hash=envelope.canonical_hash,
+                    policy_version=decision.policy_version,
+                    status="failure",
+                    error=err_label,
+                    evidence_status="locally_observed",
+                )
+                self.boundary.receipt_store.transition_action_state(
+                    envelope.crossing_id,
+                    "failed",
+                    actor_id=effective_principal,
+                    reason=err_label,
+                )
+                if envelope.action.idempotency_key:
+                    self.boundary.receipt_store.finalize_idempotency_key(
+                        idempotency_key=envelope.action.idempotency_key,
+                        principal_id=effective_principal,
+                        crossing_id=envelope.crossing_id,
+                        status="failed",
+                        response={"error": err_label},
+                    )
+                get_global_metrics().increment("executions_failed")
             raise
 
         res_hash: str | None = None
@@ -916,39 +1042,58 @@ class AppServices:
         # =====================================================================
 
         if not policy_require_post:
-            # No postcondition required: record locally-observed success (unchanged from before)
-            if claim is not None:
-                with contextlib.suppress(Exception):
-                    self.boundary.receipt_store.consume_execution_claim(
-                        claim.claim_id,
-                        executor_principal_id=effective_principal,
-                        crossing_id=envelope.crossing_id,
-                        canonical_hash=envelope.canonical_hash,
-                        approval_or_warrant_id=claim.approval_or_warrant_id,
-                        result_digest=res_hash,
-                        verification_status="unverified",
+            is_http_err = (
+                isinstance(result, dict)
+                and (
+                    result.get("outcome_status") == "failure"
+                    or (
+                        result.get("http_error") is True
+                        and isinstance(result.get("status_code"), int)
+                        and result["status_code"] >= 400
                     )
+                )
+            )
+            outcome_stat: Literal["success", "failure"] = "failure" if is_http_err else "success"
+            err_detail = (
+                f"HTTP {result.get('status_code')}: {result.get('error', 'HTTP error')}"
+                if is_http_err and isinstance(result, dict)
+                else None
+            )
+            if err_detail is not None and self.boundary.secrets_broker is not None:
+                err_detail = self.boundary.secrets_broker.redact(err_detail)
+            with contextlib.suppress(Exception):
+                self.boundary.receipt_store.consume_execution_claim(
+                    claim.claim_id,
+                    executor_principal_id=effective_principal,
+                    crossing_id=envelope.crossing_id,
+                    canonical_hash=envelope.canonical_hash,
+                    approval_or_warrant_id=claim.approval_or_warrant_id,
+                    result_digest=res_hash,
+                    verification_status="error" if is_http_err else "unverified",
+                )
             self.boundary.receipt_store.record_outcome(
                 crossing_id=envelope.crossing_id,
                 session_id=envelope.session_id,
                 canonical_hash=envelope.canonical_hash,
                 policy_version=decision.policy_version,
-                status="success",
+                status=outcome_stat,
                 result_hash=res_hash,
+                error=err_detail,
+                reason="http_error_response" if is_http_err else None,
                 evidence_status="locally_observed",
             )
             self.boundary.receipt_store.transition_action_state(
                 envelope.crossing_id,
-                "succeeded",
+                "failed" if is_http_err else "succeeded",
                 actor_id=effective_principal,
-                reason="gateway_execution_completed",
+                reason="http_error_response" if is_http_err else "gateway_execution_completed",
             )
             if envelope.action.idempotency_key:
                 self.boundary.receipt_store.finalize_idempotency_key(
                     idempotency_key=envelope.action.idempotency_key,
                     principal_id=effective_principal,
                     crossing_id=envelope.crossing_id,
-                    status="completed",
+                    status="failed" if is_http_err else "completed",
                     result_hash=res_hash,
                     response={"result": result, "status": "success"},
                 )
@@ -1482,6 +1627,19 @@ class AppServices:
         *,
         caller_context: CallerContext | None = None,
     ) -> dict[str, Any]:
+        if self.security_profile in (
+            SecurityProfile.CONTROLLED_PILOT,
+            SecurityProfile.EXTERNAL_PRODUCTION,
+        ) and (caller_context is None or not caller_context.authenticated):
+            return {
+                "error": (
+                    f"Security profile '{self.security_profile.value}' requires an "
+                    "authenticated CallerContext"
+                ),
+                "code": "unauthenticated_principal",
+                "crossing_id": crossing_id,
+            }
+
         p = self.boundary.receipt_store.get_pending_approval(crossing_id)
         if p is None:
             return {"error": f"Crossing '{crossing_id}' not found"}
@@ -1520,6 +1678,16 @@ class AppServices:
             for item in raw_env.get("provenance", [])
             if isinstance(item, dict) and "source" in item and "trust" in item
         ]
+        intent_data = raw_env.get("intent") if isinstance(raw_env.get("intent"), dict) else {}
+        raw_goal = intent_data.get("user_goal") if intent_data else raw_env.get("user_goal")
+        raw_decl = intent_data.get("declared_by", "agent") if intent_data else "agent"
+        declared_by_val: Literal["human", "agent", "system"] = (
+            "human"
+            if raw_decl == "human"
+            else "system"
+            if raw_decl == "system"
+            else "agent"
+        )
         envelope = build_envelope(
             tool=str(action_data.get("tool", "")),
             verb=str(action_data.get("verb", "other")),
@@ -1527,8 +1695,11 @@ class AppServices:
             params=action_data.get("params") or {},
             session_id=str(raw_env.get("session_id", "default")),
             agent_id=str(agent_data.get("id", "http-client")),
+            framework=str(agent_data.get("framework", "custom")),
+            model=str(agent_data.get("model", "unknown")),
             provenance=prov_items,
-            user_goal=raw_env.get("user_goal"),
+            user_goal=raw_goal,
+            declared_by=declared_by_val,
             crossing_id=crossing_id,
         )
 
@@ -1537,6 +1708,20 @@ class AppServices:
                 "error": "Canonical hash mismatch between pending approval and stored envelope",
                 "crossing_id": crossing_id,
             }
+
+        if p.approval_context_hash is not None:
+            expected_ctx_hash = compute_approval_context_hash(
+                envelope=envelope,
+                policy_version=self.boundary.engine.policy.policy_version,
+            )
+            if expected_ctx_hash != p.approval_context_hash:
+                return {
+                    "error": (
+                        "Approval authorization context mismatch "
+                        "(provenance, intent, or policy changed since approval)"
+                    ),
+                    "crossing_id": crossing_id,
+                }
 
         decision = self.boundary.engine.evaluate(envelope)
         if decision.verdict == Verdict.ASK:
@@ -1589,16 +1774,27 @@ class AppServices:
             result = self._dispatch_and_record(
                 envelope, decision, executor, caller_context=caller_context
             )
-            return {"status": "success", "result": result, "crossing_id": crossing_id}
-        except ActionBlockedError as exc:
-            # ActionBlockedError from _dispatch_and_record means postcondition verification
-            # failed or produced an unknown outcome. This is NOT a simple executor failure.
-            outcome_status = (
-                "unknown"
-                if exc.decision.rule_id.startswith("kernel:postcondition-")
-                and "refuted" not in exc.decision.rule_id
-                else "failure"
+            res_status = (
+                result.get("outcome_status")
+                if isinstance(result, dict)
+                and result.get("outcome_status") in ("success", "failure", "unknown")
+                else "success"
             )
+            return {"status": res_status, "result": result, "crossing_id": crossing_id}
+        except ActionBlockedError as exc:
+            # Distinguish pre-dispatch blocks from post-dispatch postcondition outcomes.
+            if exc.decision.rule_id in (
+                "kernel:claim-issuance-failed",
+                "kernel:hash-mismatch",
+                "kernel:postcondition-invalid",
+            ):
+                outcome_status = "blocked"
+            elif exc.decision.rule_id.startswith("kernel:postcondition-") and (
+                "refuted" not in exc.decision.rule_id
+            ):
+                outcome_status = "unknown"
+            else:
+                outcome_status = "failure"
             return {
                 "status": outcome_status,
                 "error": exc.decision.reason,
@@ -1606,6 +1802,12 @@ class AppServices:
                 "crossing_id": crossing_id,
             }
         except Exception as exc:
+            if getattr(exc, "is_indeterminate_outcome", False) is True:
+                return {
+                    "status": "unknown",
+                    "error": type(exc).__name__,
+                    "crossing_id": crossing_id,
+                }
             return {"status": "failure", "error": type(exc).__name__, "crossing_id": crossing_id}
 
     def claim_crossing_for_execution(
@@ -2529,7 +2731,7 @@ class AppServices:
             "policy": {
                 "id": self.boundary.engine.policy.policy_id,
                 "version": self.boundary.engine.policy.policy_version,
-                "yaml": self.get_policy_yaml(),
+                "yaml": self.get_policy_yaml(caller_context=caller_context),
             },
             "integrity": {
                 "ok": vr.ok,

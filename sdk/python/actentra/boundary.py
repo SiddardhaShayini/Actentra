@@ -20,6 +20,7 @@ from actentra_core.canonicalize import (
     hash_canonical,
 )
 from actentra_core.causal import CausalLink, generate_link_id
+from actentra_core.checkpoints import SecurityProfile
 from actentra_core.context import (
     ContextError,
     PostconditionSpec,
@@ -45,6 +46,7 @@ from actentra_core.envelope import (
     ProvenanceItem,
     build_envelope,
     compute_action_hash,
+    compute_approval_context_hash,
 )
 from actentra_core.evidence import EvidenceTier, build_evidence_record
 from actentra_core.identity import CallerContext
@@ -158,12 +160,20 @@ class PostconditionFailedError(ActentraError):
 class ApprovalGrant:
     """One-session, hash-bound, expiring human approval (Invariant I4)."""
 
-    __slots__ = ("canonical_hash", "session_id", "expires_at")
+    __slots__ = ("canonical_hash", "session_id", "expires_at", "approval_context_hash")
 
-    def __init__(self, canonical_hash: str, session_id: str, expires_at: float) -> None:
+    def __init__(
+        self,
+        canonical_hash: str,
+        session_id: str,
+        expires_at: float,
+        *,
+        approval_context_hash: str | None = None,
+    ) -> None:
         self.canonical_hash = canonical_hash
         self.session_id = session_id
         self.expires_at = expires_at
+        self.approval_context_hash = approval_context_hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +316,7 @@ class Boundary:
         warrant_registry: WarrantRegistry | None = None,
         verifier: Any | None = None,
         caller_context: CallerContext | None = None,
+        security_profile: SecurityProfile | str = SecurityProfile.LOCAL_DEV,
     ) -> None:
         self._engine = PolicyEngine(policy)
         self._store = receipt_store
@@ -319,6 +330,11 @@ class Boundary:
         self._secrets_broker = secrets_broker
         self._warrant_public_key = warrant_public_key
         self._caller_context = caller_context
+        self._security_profile = (
+            SecurityProfile(security_profile)
+            if isinstance(security_profile, str)
+            else security_profile
+        )
         if warrant_registry is not None:
             self._warrant_registry = warrant_registry
             if self._warrant_registry.receipt_store is None:
@@ -591,12 +607,21 @@ class Boundary:
         return bool(self._engine.frozen)
 
     def _has_valid_approval(self, envelope: ActionEnvelope) -> bool:
+        expected_ctx_hash = compute_approval_context_hash(
+            envelope=envelope,
+            policy_version=self._engine.policy.policy_version,
+        )
         with self._lock:
             key = (envelope.session_id, envelope.canonical_hash)
             grant = self._approvals.get(key)
             if grant is not None:
                 if time.monotonic() >= grant.expires_at:
                     del self._approvals[key]
+                    return False
+                if (
+                    grant.approval_context_hash is not None
+                    and grant.approval_context_hash != expected_ctx_hash
+                ):
                     return False
                 # One-time use by default; pop on consumption.
                 del self._approvals[key]
@@ -611,11 +636,21 @@ class Boundary:
             and pending.session_id == envelope.session_id
             and time.time() < pending.expires_at
         ):
-            self._store.mark_approval_consumed(envelope.crossing_id)
-            return True
+            if (
+                pending.approval_context_hash is not None
+                and pending.approval_context_hash != expected_ctx_hash
+            ):
+                return False
+            return self._store.claim_approval_for_execution(envelope.crossing_id)
         return False
 
-    def grant_approval(self, *, canonical_hash: str, session_id: str | None = None) -> None:
+    def grant_approval(
+        self,
+        *,
+        canonical_hash: str,
+        session_id: str | None = None,
+        approval_context_hash: str | None = None,
+    ) -> None:
         """Pre-approve a specific canonical_hash for one session until TTL expiry."""
         sid = session_id or self._session_id
         with self._lock:
@@ -623,7 +658,26 @@ class Boundary:
                 canonical_hash=canonical_hash,
                 session_id=sid,
                 expires_at=time.monotonic() + self._approval_ttl,
+                approval_context_hash=approval_context_hash,
             )
+
+    def grant_approval_for_envelope(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        policy_version: str | None = None,
+    ) -> str:
+        """Pre-approve an envelope bound to its full authorization context hash."""
+        ctx_hash = compute_approval_context_hash(
+            envelope=envelope,
+            policy_version=policy_version or self._engine.policy.policy_version,
+        )
+        self.grant_approval(
+            canonical_hash=envelope.canonical_hash,
+            session_id=envelope.session_id,
+            approval_context_hash=ctx_hash,
+        )
+        return ctx_hash
 
     def consume_approval(self, canonical_hash: str, *, session_id: str | None = None) -> bool:
         """Explicitly consume/remove an in-memory approval grant."""
@@ -880,6 +934,21 @@ class Boundary:
     ) -> tuple[Any, str]:
         """Internal execution helper returning ``(result, crossing_id)``."""
         ctx = caller_context or self._caller_context
+        if self._security_profile in (
+            SecurityProfile.CONTROLLED_PILOT,
+            SecurityProfile.EXTERNAL_PRODUCTION,
+        ) and (ctx is None or not ctx.authenticated):
+            deny_decision = Decision(
+                verdict=Verdict.DENY,
+                rule_id="identity:unauthenticated-caller",
+                reason=(
+                    f"Security profile '{self._security_profile.value}' requires an "
+                    "authenticated CallerContext"
+                ),
+                policy_version=self._engine.policy.policy_version,
+                canonical_hash="sha256:" + ("0" * 64),
+            )
+            raise ActionBlockedError(deny_decision, "UNAUTHENTICATED_CALLER")
         if ctx is not None and ctx.authenticated:
             if not ctx.is_agent_allowed(self._agent_id):
                 deny_decision = Decision(
@@ -1340,14 +1409,65 @@ class Boundary:
         )
 
         appr_or_war = approval_id or (f"warrant:{warrant_obj.warrant_id}" if warrant_obj else None)
-        claim = self._store.issue_execution_claim(
-            crossing_id=envelope.crossing_id,
-            executor_principal_id=principal_id,
-            session_id=envelope.session_id,
-            canonical_hash=envelope.canonical_hash,
-            approval_or_warrant_id=appr_or_war,
-            context_hash=exec_ctx.context_hash,
-        )
+        try:
+            claim = self._store.issue_execution_claim(
+                crossing_id=envelope.crossing_id,
+                executor_principal_id=principal_id,
+                session_id=envelope.session_id,
+                canonical_hash=envelope.canonical_hash,
+                approval_or_warrant_id=appr_or_war,
+                context_hash=exec_ctx.context_hash,
+            )
+            if (
+                claim is None
+                or claim.status != "issued"
+                or claim.crossing_id != envelope.crossing_id
+                or claim.canonical_hash != envelope.canonical_hash
+                or claim.is_expired()
+            ):
+                raise RuntimeError("Issued execution claim is invalid or unusable")
+        except Exception as exc:
+            err_label = f"Execution claim issuance failed ({type(exc).__name__})"
+            if self._secrets_broker is not None:
+                err_label = self._secrets_broker.redact(err_label)
+            with contextlib.suppress(Exception):
+                self._store.record_outcome(
+                    crossing_id=envelope.crossing_id,
+                    session_id=envelope.session_id,
+                    canonical_hash=envelope.canonical_hash,
+                    policy_version=decision.policy_version,
+                    status="failure",
+                    error=err_label,
+                    reason="execution_claim_failed",
+                    evidence_status="locally_observed",
+                )
+            with contextlib.suppress(Exception):
+                self._store.transition_action_state(
+                    envelope.crossing_id,
+                    "failed",
+                    actor_id="kernel",
+                    reason="execution_claim_failed",
+                )
+            if idempotency_key:
+                with contextlib.suppress(Exception):
+                    self._store.finalize_idempotency_key(
+                        idempotency_key=idempotency_key,
+                        principal_id=effective_principal_id,
+                        crossing_id=envelope.crossing_id,
+                        status="failed",
+                        response={"error": "execution_claim_failed"},
+                    )
+            raise ActionBlockedError(
+                Decision(
+                    verdict=Verdict.HOLD,
+                    rule_id="kernel:claim-issuance-failed",
+                    reason=f"{err_label}; execution blocked before dispatch",
+                    policy_version=decision.policy_version,
+                    canonical_hash=envelope.canonical_hash,
+                ),
+                envelope.crossing_id,
+            ) from exc
+
         self._store.transition_action_state(
             envelope.crossing_id,
             "claimed",
@@ -1370,6 +1490,7 @@ class Boundary:
             err_label = type(exc).__name__
             if self._secrets_broker is not None:
                 err_label = self._secrets_broker.redact(err_label)
+            is_indeterminate = getattr(exc, "is_indeterminate_outcome", False) is True
             with contextlib.suppress(Exception):
                 self._store.consume_execution_claim(
                     claim.claim_id,
@@ -1377,32 +1498,58 @@ class Boundary:
                     crossing_id=envelope.crossing_id,
                     canonical_hash=envelope.canonical_hash,
                     approval_or_warrant_id=claim.approval_or_warrant_id,
-                    verification_status="error",
+                    verification_status="unknown" if is_indeterminate else "error",
                 )
-            self._store.record_outcome(
-                crossing_id=envelope.crossing_id,
-                session_id=envelope.session_id,
-                canonical_hash=envelope.canonical_hash,
-                policy_version=decision.policy_version,
-                status="failure",
-                error=err_label,
-                evidence_status="locally_observed",
-            )
-            self._store.transition_action_state(
-                envelope.crossing_id,
-                "failed",
-                actor_id=principal_id,
-                reason=err_label,
-            )
-            if idempotency_key:
-                self._store.finalize_idempotency_key(
-                    idempotency_key=idempotency_key,
-                    principal_id=effective_principal_id,
+            if is_indeterminate:
+                self._store.record_outcome(
                     crossing_id=envelope.crossing_id,
-                    status="failed",
-                    response={"error": err_label},
+                    session_id=envelope.session_id,
+                    canonical_hash=envelope.canonical_hash,
+                    policy_version=decision.policy_version,
+                    status="unknown",
+                    error=err_label,
+                    reason="indeterminate_remote_outcome",
+                    evidence_status="unknown",
                 )
-            get_global_metrics().increment("executions_failed")
+                self._store.transition_action_state(
+                    envelope.crossing_id,
+                    "unknown",
+                    actor_id=principal_id,
+                    reason=err_label,
+                )
+                if idempotency_key:
+                    self._store.finalize_idempotency_key(
+                        idempotency_key=idempotency_key,
+                        principal_id=effective_principal_id,
+                        crossing_id=envelope.crossing_id,
+                        status="reconciliation_required",
+                        response={"error": err_label, "status": "unknown"},
+                    )
+            else:
+                self._store.record_outcome(
+                    crossing_id=envelope.crossing_id,
+                    session_id=envelope.session_id,
+                    canonical_hash=envelope.canonical_hash,
+                    policy_version=decision.policy_version,
+                    status="failure",
+                    error=err_label,
+                    evidence_status="locally_observed",
+                )
+                self._store.transition_action_state(
+                    envelope.crossing_id,
+                    "failed",
+                    actor_id=principal_id,
+                    reason=err_label,
+                )
+                if idempotency_key:
+                    self._store.finalize_idempotency_key(
+                        idempotency_key=idempotency_key,
+                        principal_id=effective_principal_id,
+                        crossing_id=envelope.crossing_id,
+                        status="failed",
+                        response={"error": err_label},
+                    )
+                get_global_metrics().increment("executions_failed")
             raise
 
         result_hash: str | None = None
@@ -1413,6 +1560,25 @@ class Boundary:
             result_hash = None
 
         if not effective_verify_postcondition:
+            is_http_err = (
+                isinstance(result, dict)
+                and (
+                    result.get("outcome_status") == "failure"
+                    or (
+                        result.get("http_error") is True
+                        and isinstance(result.get("status_code"), int)
+                        and result["status_code"] >= 400
+                    )
+                )
+            )
+            outcome_stat: Literal["success", "failure"] = "failure" if is_http_err else "success"
+            err_detail = (
+                f"HTTP {result.get('status_code')}: {result.get('error', 'HTTP error')}"
+                if is_http_err and isinstance(result, dict)
+                else None
+            )
+            if err_detail is not None and self._secrets_broker is not None:
+                err_detail = self._secrets_broker.redact(err_detail)
             with contextlib.suppress(Exception):
                 self._store.consume_execution_claim(
                     claim.claim_id,
@@ -1421,33 +1587,37 @@ class Boundary:
                     canonical_hash=envelope.canonical_hash,
                     approval_or_warrant_id=claim.approval_or_warrant_id,
                     result_digest=result_hash,
-                    verification_status="unverified",
+                    verification_status="error" if is_http_err else "unverified",
                 )
             self._store.record_outcome(
                 crossing_id=envelope.crossing_id,
                 session_id=envelope.session_id,
                 canonical_hash=envelope.canonical_hash,
                 policy_version=decision.policy_version,
-                status="success",
+                status=outcome_stat,
                 result_hash=result_hash,
+                error=err_detail,
+                reason="http_error_response" if is_http_err else None,
                 evidence_status="locally_observed",
             )
             self._store.transition_action_state(
                 envelope.crossing_id,
-                "succeeded",
+                "failed" if is_http_err else "succeeded",
                 actor_id=principal_id,
-                reason="execution_completed",
+                reason="http_error_response" if is_http_err else "execution_completed",
             )
             if idempotency_key:
                 self._store.finalize_idempotency_key(
                     idempotency_key=idempotency_key,
                     principal_id=effective_principal_id,
                     crossing_id=envelope.crossing_id,
-                    status="completed",
+                    status="failed" if is_http_err else "completed",
                     result_hash=result_hash,
-                    response={"result": result, "status": "success"},
+                    response={"result": result, "status": outcome_stat},
                 )
-            get_global_metrics().increment("executions_succeeded")
+            get_global_metrics().increment(
+                "executions_failed" if is_http_err else "executions_succeeded"
+            )
             get_global_metrics().record_latency(f"tool:{envelope.action.tool}", time.time() - t0)
             self._engine.budget_tracker.record_usage(envelope)
             return result, envelope.crossing_id

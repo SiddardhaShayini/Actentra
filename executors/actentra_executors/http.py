@@ -32,6 +32,48 @@ _ALL_METHODS = _SAFE_METHODS | _MUTATING_METHODS
 _SECRET_REF_PATTERN = re.compile(r"secret:([a-zA-Z0-9_\-]+)")
 
 
+class IndeterminateOutcomeError(ExecutorError):
+    """Raised when a remote request may have reached the target and its outcome is unknown."""
+
+    is_indeterminate_outcome: bool = True
+    outcome_status: str = "unknown"
+
+
+class HTTPResponseError(ExecutorError):
+    """Raised when an HTTP request receives a non-success (4xx/5xx) status code."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        url: str,
+        headers: dict[str, str],
+        body: str,
+        error: str,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.url = url
+        self.headers = headers
+        self.body = body
+        self.byte_count = len(body.encode("utf-8"))
+        self.truncated = False
+        self.error = error
+
+    def to_response_dict(self) -> dict[str, Any]:
+        """Return a sanitized dictionary representation of the HTTP error response."""
+        return {
+            "status_code": self.status_code,
+            "url": self.url,
+            "headers": dict(self.headers),
+            "body": self.body,
+            "byte_count": self.byte_count,
+            "truncated": self.truncated,
+            "error": self.error,
+        }
+
+
 def _is_private_ip(ip_str: str) -> bool:
     """Check if an IP string belongs to private, loopback, link-local, or cloud metadata ranges."""
     try:
@@ -575,18 +617,25 @@ class ScopedHTTPExecutor:
                         k: self._secrets_broker.redact(str(v)) for k, v in resp_headers.items()
                     }
 
-                return {
+                is_http_error = status_code >= 400
+                payload: dict[str, Any] = {
                     "status_code": status_code,
+                    "ok": not is_http_error,
+                    "outcome_status": "failure" if is_http_error else "success",
                     "url": canon_url,
                     "headers": resp_headers,
                     "body": text_content,
                     "byte_count": len(content_bytes),
                     "truncated": truncated,
                 }
+                if is_http_error:
+                    payload["http_error"] = True
+                    payload["error"] = f"HTTP {status_code}"
+                return payload
         except HTTPError as exc:
             err_body = exc.read(4096).decode("utf-8", errors="replace")
             err_reason = str(exc.reason)
-            resp_headers_dict = dict(exc.headers)
+            resp_headers_dict = {str(k): str(v) for k, v in dict(exc.headers).items()}
             if self._secrets_broker is not None:
                 err_body = self._secrets_broker.redact(err_body)
                 err_reason = self._secrets_broker.redact(err_reason)
@@ -594,7 +643,10 @@ class ScopedHTTPExecutor:
                     k: self._secrets_broker.redact(str(v)) for k, v in resp_headers_dict.items()
                 }
             return {
-                "status_code": exc.code,
+                "status_code": int(exc.code),
+                "ok": False,
+                "outcome_status": "failure",
+                "http_error": True,
                 "url": canon_url,
                 "headers": resp_headers_dict,
                 "body": err_body,
@@ -602,13 +654,47 @@ class ScopedHTTPExecutor:
                 "truncated": False,
                 "error": err_reason,
             }
+        except TimeoutError as exc:
+            raise IndeterminateOutcomeError(
+                f"HTTP request timed out after {timeout}s; remote outcome is unknown"
+            ) from exc
+        except (
+            http.client.HTTPException,
+            ConnectionResetError,
+            BrokenPipeError,
+            ssl.SSLError,
+        ) as exc:
+            err_msg = (
+                f"HTTP transport interrupted ({type(exc).__name__}); "
+                "remote outcome is unknown"
+            )
+            if self._secrets_broker is not None:
+                err_msg = self._secrets_broker.redact(err_msg)
+            raise IndeterminateOutcomeError(err_msg) from exc
         except URLError as exc:
-            err_msg = f"HTTP connection failed: {exc.reason}"
+            reason = exc.reason
+            if isinstance(
+                reason,
+                (
+                    TimeoutError,
+                    socket.timeout,
+                    http.client.HTTPException,
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    ssl.SSLError,
+                ),
+            ):
+                err_msg = (
+                    f"HTTP transport interrupted ({type(reason).__name__}); "
+                    "remote outcome is unknown"
+                )
+                if self._secrets_broker is not None:
+                    err_msg = self._secrets_broker.redact(err_msg)
+                raise IndeterminateOutcomeError(err_msg) from exc
+            err_msg = f"HTTP connection failed: {reason}"
             if self._secrets_broker is not None:
                 err_msg = self._secrets_broker.redact(err_msg)
             raise ExecutorError(err_msg) from exc
-        except TimeoutError as exc:
-            raise ExecutorError(f"HTTP request timed out after {timeout}s") from exc
         except ExecutorError as exc:
             if self._secrets_broker is not None:
                 raise ExecutorError(self._secrets_broker.redact(str(exc))) from exc
