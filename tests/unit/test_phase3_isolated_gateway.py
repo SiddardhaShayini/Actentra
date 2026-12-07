@@ -6,6 +6,7 @@ import io
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -1027,6 +1028,34 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
         cwd=workspace,
         pythonpath=os.environ.get("PYTHONPATH", ""),
     )
+    process_exec_rule = next(
+        line for line in sbpl.splitlines() if line.startswith("(allow process-exec")
+    )
+    read_rule = next(line for line in sbpl.splitlines() if line.startswith("(allow file-read*"))
+    map_rule = next(
+        line for line in sbpl.splitlines() if line.startswith("(allow file-map-executable")
+    )
+    diagnostic_profile_path = temp_dir / "diagnostic.sb"
+    diagnostic_profile_path.write_text(
+        sbpl.replace(read_rule, '(allow file-read* (subpath "/"))').replace(
+            map_rule, '(allow file-map-executable (subpath "/"))'
+        ),
+        encoding="utf-8",
+    )
+    diagnostic = subprocess.run(  # noqa: S603
+        [
+            "/usr/bin/sandbox-exec",
+            "-f",
+            str(diagnostic_profile_path),
+            sys.executable,
+            "-c",
+            "print('sandbox-diagnostic-ok')",
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        cwd=workspace,
+    )
     host_secret = tmp_path / "host-secret.txt"
     host_secret.write_text("not-for-worker", encoding="utf-8")
     outside_write = tmp_path / "host-write.txt"
@@ -1074,14 +1103,17 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
             / "MacOS"
             / "Python"
         )
-        process_exec_rule = next(
-            line for line in sbpl.splitlines() if line.startswith("(allow process-exec")
+        broad_read_probe = (
+            diagnostic.returncode,
+            diagnostic.stdout,
+            diagnostic.stderr,
         )
         assert return_code == 0, (
             f"worker exited {return_code}; stdout={stdout!r}; stderr={stderr!r}; "
             f"python={sys.executable!r}; base_prefix={sys.base_prefix!r}; "
             f"framework_python_exists={framework_python.is_file()}; "
-            f"process_exec_rule={process_exec_rule!r}"
+            f"process_exec_rule={process_exec_rule!r}; "
+            f"broad_read_probe={broad_read_probe!r}"
         )
         assert "host-read-denied" in stdout
         assert "host-write-denied" in stdout
