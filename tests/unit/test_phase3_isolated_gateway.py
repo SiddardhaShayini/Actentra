@@ -371,7 +371,11 @@ def test_broker_end_to_end_fs_sqlite_and_fail_closed_gates(
         },
         caller_context=ctx,
     )
-    assert write_resp["status"] == "success", write_resp
+    assert write_resp["status"] == "success", (
+        f"error={write_resp.get('error')!r}; "
+        f"outcome_error={(write_resp.get('outcome') or {}).get('error')!r}; "
+        f"rule_id={write_resp.get('rule_id')!r}"
+    )
     assert target_file.read_text(encoding="utf-8") == "isolated-content"
     out_rec = store.get_outcome_receipt(write_resp["crossing_id"])
     assert out_rec is not None and out_rec.evidence_status == "externally_verified"
@@ -594,7 +598,11 @@ def test_broker_credential_isolation_and_http_redaction(tmp_path: Path) -> None:
         if resp["status"] == "failure" and "10013" in str(resp.get("error", "")):
             pytest.skip("Loopback socket restricted inside worker sandbox")
 
-        assert resp["status"] == "success"
+        assert resp["status"] == "success", (
+            f"error={resp.get('error')!r}; "
+            f"outcome_error={(resp.get('outcome') or {}).get('error')!r}; "
+            f"rule_id={resp.get('rule_id')!r}"
+        )
         assert raw_api not in str(resp)
         assert unused_secret not in str(resp)
         assert "[REDACTED]" in resp["outcome"]["result"]["body"]
