@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,12 +38,14 @@ def _build_seatbelt_profile(
     cwd: Path,
     pythonpath: str = "",
 ) -> str:
-    process_executables = [_resolved_path(executable)]
+    process_executables = [executable.expanduser(), _resolved_path(executable)]
     framework_python = (
         Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
     )
     if framework_python.is_file():
-        process_executables.append(_resolved_path(framework_python))
+        process_executables.extend(
+            [framework_python.expanduser(), _resolved_path(framework_python)]
+        )
 
     executable_paths = [
         Path("/System"),
@@ -50,31 +53,59 @@ def _build_seatbelt_profile(
         Path("/bin"),
         Path("/sbin"),
         Path("/etc"),
+        Path("/opt/homebrew"),
+        Path("/usr/local"),
         Path(sys.prefix),
         Path(sys.base_prefix),
         Path(sys.executable).parent,
+        executable.parent,
     ]
     pythonpath_paths = [Path(path) for path in pythonpath.split(os.pathsep) if path]
     executable_paths.extend(pythonpath_paths)
-    read_paths = [
+
+    read_paths: list[Path] = [
         *executable_paths,
         cwd,
+        Path("/Library/Preferences"),
+        Path("/Library/Apple"),
+        Path("/private/var/db/timezone"),
+        Path("/private/var/db/dyld"),
+        Path("/private/var/run"),
+        Path("/dev/fd"),
+    ]
+    base_prefix_path = Path(sys.base_prefix)
+    if base_prefix_path.parent.name == "Versions":
+        read_paths.append(base_prefix_path.parent.parent)
+
+    write_paths: list[Path] = []
+    if profile.workspace_root is not None:
+        read_paths.append(profile.workspace_root)
+        write_paths.append(profile.workspace_root)
+    if profile.temp_dir is not None:
+        read_paths.append(profile.temp_dir)
+        write_paths.append(profile.temp_dir)
+    if profile.sqlite_db_path is not None:
+        read_paths.append(profile.sqlite_db_path.parent)
+        write_paths.append(profile.sqlite_db_path.parent)
+
+    read_literals = [
         Path("/dev/null"),
         Path("/dev/zero"),
         Path("/dev/random"),
         Path("/dev/urandom"),
+        Path("/dev/dtracehelper"),
     ]
-    write_paths: list[Path] = []
-    if profile.workspace_root is not None:
-        write_paths.append(profile.workspace_root)
-    if profile.temp_dir is not None:
-        write_paths.append(profile.temp_dir)
-    if profile.sqlite_db_path is not None:
-        write_paths.append(profile.sqlite_db_path.parent)
+    write_literals = [
+        Path("/dev/null"),
+        Path("/dev/dtracehelper"),
+    ]
 
     read_rules = [
         f"(subpath {_sbpl_literal(str(_resolved_path(path)))})"
         for path in dict.fromkeys(read_paths)
+    ] + [
+        f"(literal {_sbpl_literal(str(path))})"
+        for path in dict.fromkeys(read_literals)
     ]
     executable_rules = [
         f"(subpath {_sbpl_literal(str(_resolved_path(path)))})"
@@ -83,6 +114,9 @@ def _build_seatbelt_profile(
     write_rules = [
         f"(subpath {_sbpl_literal(str(_resolved_path(path)))})"
         for path in dict.fromkeys(write_paths)
+    ] + [
+        f"(literal {_sbpl_literal(str(path))})"
+        for path in dict.fromkeys(write_literals)
     ]
     rules = [
         "(version 1)",
@@ -101,9 +135,8 @@ def _build_seatbelt_profile(
         '(allow mach-lookup (global-name "com.apple.mDNSResponder"))',
         "(allow file-read* " + " ".join(read_rules) + ")",
         "(allow file-map-executable " + " ".join(executable_rules) + ")",
+        "(allow file-write* " + " ".join(write_rules) + ")",
     ]
-    if write_rules:
-        rules.append("(allow file-write* " + " ".join(write_rules) + ")")
     if profile.control_dir is not None:
         control_dir = _sbpl_literal(str(_resolved_path(profile.control_dir)))
         rules.append(f"(deny file-read* file-write* (subpath {control_dir}))")
@@ -162,6 +195,14 @@ class MacOSSandboxedProcess:
             ) from exc
 
     def terminate_tree(self) -> None:
+        if sys.platform != "win32":
+            killpg = getattr(os, "killpg", None)
+            getpgid = getattr(os, "getpgid", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if callable(killpg) and callable(getpgid) and sigkill is not None:
+                with contextlib.suppress(OSError):
+                    killpg(getpgid(self._proc.pid), sigkill)
+                    return
         with contextlib.suppress(OSError):
             self._proc.kill()
 
@@ -250,6 +291,7 @@ class MacOSSeatbeltSandbox:
                 cwd=str(cwd),
                 env=env,
                 close_fds=True,
+                start_new_session=True,
             )
         except OSError as exc:
             if profile_path is not None:
