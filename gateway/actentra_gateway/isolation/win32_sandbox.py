@@ -321,13 +321,18 @@ def _win32_libs() -> tuple[Any, Any, Any]:
     return k32, adv, userenv
 
 
+def _last_win_error() -> int:
+    fn = getattr(ctypes, "get_last_error", None)
+    return int(fn()) if callable(fn) else 0
+
+
 def _apply_sddl_label(target_path: Path, sddl: str) -> None:
     k32, adv, _ = _win32_libs()
     sd = wintypes.LPVOID()
     if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
         sddl, _SDDL_REVISION_1, ctypes.byref(sd), None
     ):
-        err = ctypes.get_last_error()
+        err = _last_win_error()
         raise SandboxViolationError(f"Failed to parse SDDL label {sddl!r}: winerr={err}")
     try:
         sacl_present = wintypes.BOOL()
@@ -421,14 +426,14 @@ def _create_pipe_pair(k32: Any) -> tuple[int, int]:
     r_handle = wintypes.HANDLE()
     w_handle = wintypes.HANDLE()
     if not k32.CreatePipe(ctypes.byref(r_handle), ctypes.byref(w_handle), ctypes.byref(sa), 0):
-        raise SandboxViolationError(f"CreatePipe failed: winerr={ctypes.get_last_error()}")
+        raise SandboxViolationError(f"CreatePipe failed: winerr={_last_win_error()}")
     return int(r_handle.value or 0), int(w_handle.value or 0)
 
 
 def _create_configured_job(k32: Any, profile: WorkerCapabilityProfile) -> int:
     job = k32.CreateJobObjectW(None, None)
     if not job:
-        raise SandboxViolationError(f"CreateJobObjectW failed: winerr={ctypes.get_last_error()}")
+        raise SandboxViolationError(f"CreateJobObjectW failed: winerr={_last_win_error()}")
 
     ext = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
     flags = (
@@ -449,7 +454,7 @@ def _create_configured_job(k32: Any, profile: WorkerCapabilityProfile) -> int:
         ctypes.byref(ext),
         ctypes.sizeof(ext),
     ):
-        err = ctypes.get_last_error()
+        err = _last_win_error()
         k32.CloseHandle(job)
         raise SandboxViolationError(
             f"SetInformationJobObject(ExtendedLimits) failed: winerr={err}"
@@ -462,7 +467,7 @@ def _create_configured_job(k32: Any, profile: WorkerCapabilityProfile) -> int:
         ctypes.byref(ui),
         ctypes.sizeof(ui),
     ):
-        err = ctypes.get_last_error()
+        err = _last_win_error()
         k32.CloseHandle(job)
         raise SandboxViolationError(
             f"SetInformationJobObject(UIRestrictions) failed: winerr={err}"
@@ -561,6 +566,8 @@ class Win32SandboxedProcess:
 
 
 def _open_fd_stream(win_handle: int, mode: str) -> IO[bytes]:
+    if sys.platform != "win32":
+        raise SandboxViolationError("Win32 handle streams are only supported on Windows")
     import msvcrt
 
     flags = os.O_RDONLY if "r" in mode else os.O_WRONLY
@@ -601,7 +608,7 @@ class Win32RestrictedSandbox:
         proc_tok = wintypes.HANDLE()
         if not adv.OpenProcessToken(k32.GetCurrentProcess(), _TOKEN_ACCESS, ctypes.byref(proc_tok)):
             raise SandboxViolationError(
-                f"OpenProcessToken failed: winerr={ctypes.get_last_error()}"
+                f"OpenProcessToken failed: winerr={_last_win_error()}"
             )
 
         restricted_tok = wintypes.HANDLE()
@@ -629,12 +636,12 @@ class Win32RestrictedSandbox:
                 ctypes.byref(restricted_tok),
             ):
                 raise SandboxViolationError(
-                    f"CreateRestrictedToken failed: winerr={ctypes.get_last_error()}"
+                    f"CreateRestrictedToken failed: winerr={_last_win_error()}"
                 )
 
             if not adv.ConvertStringSidToSidW("S-1-16-4096", ctypes.byref(low_sid)):
                 raise SandboxViolationError(
-                    f"ConvertStringSidToSidW(Low IL) failed: winerr={ctypes.get_last_error()}"
+                    f"ConvertStringSidToSidW(Low IL) failed: winerr={_last_win_error()}"
                 )
             tml = _TOKEN_MANDATORY_LABEL(
                 Label=_SID_AND_ATTRIBUTES(Sid=low_sid, Attributes=_SE_GROUP_INTEGRITY)
@@ -643,7 +650,7 @@ class Win32RestrictedSandbox:
                 restricted_tok, _TOKEN_INTEGRITY_LEVEL, ctypes.byref(tml), ctypes.sizeof(tml)
             ):
                 raise SandboxViolationError(
-                    f"SetTokenInformation(Low IL) failed: winerr={ctypes.get_last_error()}"
+                    f"SetTokenInformation(Low IL) failed: winerr={_last_win_error()}"
                 )
 
             handles_arr = (wintypes.HANDLE * 3)(stdin_r, stdout_w, stderr_w)
@@ -654,7 +661,7 @@ class Win32RestrictedSandbox:
                 attr_buf, 1, 0, ctypes.byref(attr_size)
             ):
                 raise SandboxViolationError(
-                    f"InitializeProcThreadAttributeList failed: winerr={ctypes.get_last_error()}"
+                    f"InitializeProcThreadAttributeList failed: winerr={_last_win_error()}"
                 )
             if not k32.UpdateProcThreadAttribute(
                 attr_buf,
@@ -667,7 +674,7 @@ class Win32RestrictedSandbox:
             ):
                 raise SandboxViolationError(
                     "UpdateProcThreadAttribute(HANDLE_LIST) failed: "
-                    f"winerr={ctypes.get_last_error()}"
+                    f"winerr={_last_win_error()}"
                 )
 
             si = _STARTUPINFOEXW()
@@ -706,11 +713,11 @@ class Win32RestrictedSandbox:
                 ctypes.byref(pi),
             ):
                 raise SandboxViolationError(
-                    f"CreateProcessAsUserW failed: winerr={ctypes.get_last_error()}"
+                    f"CreateProcessAsUserW failed: winerr={_last_win_error()}"
                 )
 
             if not k32.AssignProcessToJobObject(job, pi.hProcess):
-                err = ctypes.get_last_error()
+                err = _last_win_error()
                 k32.TerminateJobObject(job, 1)
                 k32.CloseHandle(pi.hThread)
                 k32.CloseHandle(pi.hProcess)
@@ -847,7 +854,7 @@ class Win32AppContainerSandbox:
             ):
                 raise SandboxViolationError(
                     f"UpdateProcThreadAttribute(SECURITY_CAPABILITIES) failed: "
-                    f"winerr={ctypes.get_last_error()}"
+                    f"winerr={_last_win_error()}"
                 )
             if not k32.UpdateProcThreadAttribute(
                 attr_buf,
@@ -894,11 +901,11 @@ class Win32AppContainerSandbox:
                 ctypes.byref(pi),
             ):
                 raise SandboxViolationError(
-                    f"AppContainer CreateProcessW failed: winerr={ctypes.get_last_error()}"
+                    f"AppContainer CreateProcessW failed: winerr={_last_win_error()}"
                 )
 
             if not k32.AssignProcessToJobObject(job, pi.hProcess):
-                err = ctypes.get_last_error()
+                err = _last_win_error()
                 k32.TerminateJobObject(job, 1)
                 k32.CloseHandle(pi.hThread)
                 k32.CloseHandle(pi.hProcess)
