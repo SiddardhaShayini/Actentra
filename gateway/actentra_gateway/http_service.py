@@ -43,6 +43,7 @@ from actentra_core.identity import (
     get_default_delegation_registry,
     resolve_http_caller_context,
 )
+from actentra_gateway.broker import ExecutionBroker
 from actentra_gateway.protocol import (
     GatewayProtocolError,
     build_gateway_response,
@@ -1329,6 +1330,15 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            broker = getattr(self.server, "execution_broker", None)
+            if broker is not None:
+                proto_resp = broker.execute_gateway_request(data, caller_context=caller_ctx)
+                if str(proto_resp.get("rule_id", "")).startswith("identity:"):
+                    self._send_json(HTTPStatus.FORBIDDEN, proto_resp)
+                else:
+                    self._send_json(HTTPStatus.OK, proto_resp)
+                return
+
             resp = services.submit_crossing(
                 crossing_payload, execute=execute, caller_context=caller_ctx
             )
@@ -2235,6 +2245,7 @@ class ActentraHTTPServer(ThreadingHTTPServer):
         allowed_hosts: tuple[str, ...] | list[str] | None = None,
         trusted_proxies: tuple[str, ...] | list[str] | None = None,
         request_timeout: float = 30.0,
+        execution_broker: ExecutionBroker | None = None,
     ) -> None:
         host = server_address[0]
         mode = (
@@ -2347,14 +2358,19 @@ class ActentraHTTPServer(ThreadingHTTPServer):
         if ssl_context is not None:
             self.socket = ssl_context.wrap_socket(self.socket, server_side=True)
 
-        self.services = AppServices(
-            boundary,
-            executor_registry=executor_registry,
-            approval_ttl_seconds=approval_ttl_seconds,
-            checkpoint_anchor=checkpoint_anchor,
-            key_ring=key_ring,
-            security_profile=profile,
+        self.services = (
+            execution_broker.services
+            if execution_broker is not None
+            else AppServices(
+                boundary,
+                executor_registry=executor_registry,
+                approval_ttl_seconds=approval_ttl_seconds,
+                checkpoint_anchor=checkpoint_anchor,
+                key_ring=key_ring,
+                security_profile=profile,
+            )
         )
+        self.execution_broker: ExecutionBroker | None = execution_broker
         self.security_profile = self.services.security_profile
         self.delegation_registry = self.services.delegation_registry
 
@@ -2502,6 +2518,7 @@ def create_gateway_server(
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
     trusted_proxies: tuple[str, ...] | list[str] | None = None,
     request_timeout: float = 30.0,
+    execution_broker: ExecutionBroker | None = None,
 ) -> ActentraHTTPServer:
     """Create a configured ActentraHTTPServer ready to serve."""
     return ActentraHTTPServer(
@@ -2527,6 +2544,7 @@ def create_gateway_server(
         allowed_hosts=allowed_hosts,
         trusted_proxies=trusted_proxies,
         request_timeout=request_timeout,
+        execution_broker=execution_broker,
     )
 
 
@@ -2555,6 +2573,7 @@ def serve_http(
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
     trusted_proxies: tuple[str, ...] | list[str] | None = None,
     request_timeout: float = 30.0,
+    execution_broker: ExecutionBroker | None = None,
 ) -> None:
     """Run the Actentra HTTP Gateway service synchronously."""
     server = create_gateway_server(
@@ -2581,6 +2600,7 @@ def serve_http(
         allowed_hosts=allowed_hosts,
         trusted_proxies=trusted_proxies,
         request_timeout=request_timeout,
+        execution_broker=execution_broker,
     )
     scheme = "https" if server.is_tls else "http"
     print(
