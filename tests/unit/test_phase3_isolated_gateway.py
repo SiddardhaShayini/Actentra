@@ -371,7 +371,7 @@ def test_broker_end_to_end_fs_sqlite_and_fail_closed_gates(
         },
         caller_context=ctx,
     )
-    assert write_resp["status"] == "success"
+    assert write_resp["status"] == "success", write_resp
     assert target_file.read_text(encoding="utf-8") == "isolated-content"
     out_rec = store.get_outcome_receipt(write_resp["crossing_id"])
     assert out_rec is not None and out_rec.evidence_status == "externally_verified"
@@ -982,8 +982,12 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
         cwd=workspace,
     )
     try:
-        assert sandbox_proc.wait(timeout=10.0) == 0
+        return_code = sandbox_proc.wait(timeout=10.0)
         stdout = sandbox_proc.stdout.read().decode("utf-8")
+        stderr = sandbox_proc.stderr.read().decode("utf-8")
+        assert return_code == 0, (
+            f"worker exited {return_code}; stdout={stdout!r}; stderr={stderr!r}"
+        )
         assert "host-read-denied" in stdout
         assert "host-write-denied" in stdout
         assert workspace_write.read_text(encoding="utf-8") == "workspace-ok"
