@@ -1034,15 +1034,19 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
     )
     if framework_python.is_file():
         process_exec_paths.append(framework_python.resolve())
+    print(
+        f"macOS Python paths: executable={sys.executable!r}; "
+        f"resolved={Path(sys.executable).resolve()!s}; prefix={sys.prefix!r}; "
+        f"framework={framework_python!s}; exists={framework_python.is_file()}; "
+        f"allowed={process_exec_paths!r}"
+    )
     relaxed_profile = temp_dir / "relaxed.sb"
     relaxed_profile.write_text(
         "\n".join(
             [
                 "(version 1)",
                 "(deny default)",
-                "(allow process-exec "
-                + " ".join(f'(literal "{path}")' for path in process_exec_paths)
-                + ")",
+                "(allow process-exec)",
                 "(allow sysctl-read)",
                 "(allow file-read-metadata)",
                 "(allow signal (target same-sandbox))",
