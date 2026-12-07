@@ -39,7 +39,7 @@ def _build_seatbelt_profile(
 ) -> str:
     process_executables = [_resolved_path(executable)]
     framework_python = (
-        Path(sys.prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+        Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
     )
     if framework_python.is_file():
         process_executables.append(_resolved_path(framework_python))

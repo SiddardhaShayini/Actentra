@@ -6,7 +6,6 @@ import io
 import os
 import socket
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -991,6 +990,14 @@ def test_macos_seatbelt_profile_limits_worker_access(tmp_path: Path) -> None:
     assert f"(subpath {quoted_source})" in next(
         line for line in sbpl.splitlines() if line.startswith("(allow file-map-executable")
     )
+    framework_python = (
+        Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    )
+    if framework_python.is_file():
+        process_exec_rule = next(
+            line for line in sbpl.splitlines() if line.startswith("(allow process-exec")
+        )
+        assert f"(literal {_sbpl_literal(str(framework_python.resolve()))})" in process_exec_rule
 
 
 def test_tier1_sandbox_selects_macos_seatbelt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1009,77 +1016,6 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
     host_secret.write_text("not-for-worker", encoding="utf-8")
     outside_write = tmp_path / "host-write.txt"
     workspace_write = workspace / "worker-write.txt"
-    baseline_profile = temp_dir / "baseline.sb"
-    baseline_profile.write_text("(version 1)\n(allow default)\n", encoding="utf-8")
-    baseline = subprocess.run(  # noqa: S603
-        [
-            "/usr/bin/sandbox-exec",
-            "-f",
-            str(baseline_profile),
-            sys.executable,
-            "-c",
-            "print('sandbox-baseline-ok')",
-        ],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    assert baseline.returncode == 0, (
-        f"baseline sandbox exited {baseline.returncode}; "
-        f"stdout={baseline.stdout!r}; stderr={baseline.stderr!r}"
-    )
-    process_exec_paths = [Path(sys.executable).resolve()]
-    framework_python = (
-        Path(sys.prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
-    )
-    if framework_python.is_file():
-        process_exec_paths.append(framework_python.resolve())
-    print(
-        f"macOS Python paths: executable={sys.executable!r}; "
-        f"resolved={Path(sys.executable).resolve()!s}; prefix={sys.prefix!r}; "
-        f"framework={framework_python!s}; exists={framework_python.is_file()}; "
-        f"allowed={process_exec_paths!r}"
-    )
-    relaxed_profile = temp_dir / "relaxed.sb"
-    relaxed_profile.write_text(
-        "\n".join(
-            [
-                "(version 1)",
-                "(deny default)",
-                "(allow process-exec)",
-                "(allow sysctl-read)",
-                "(allow file-read-metadata)",
-                "(allow signal (target same-sandbox))",
-                "(allow process-info* (target same-sandbox))",
-                '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))',
-                '(allow mach-lookup (global-name "com.apple.mDNSResponder"))',
-                '(allow file-read* (subpath "/"))',
-                '(allow file-map-executable (subpath "/"))',
-                f'(allow file-write* (subpath "{workspace.resolve()}") '
-                f'(subpath "{temp_dir.resolve()}"))',
-                f'(deny file-read* file-write* (subpath "{(tmp_path / "control").resolve()}"))',
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    relaxed = subprocess.run(  # noqa: S603
-        [
-            "/usr/bin/sandbox-exec",
-            "-f",
-            str(relaxed_profile),
-            sys.executable,
-            "-c",
-            "print('sandbox-relaxed-ok')",
-        ],
-        capture_output=True,
-        check=False,
-        text=True,
-    )
-    print(
-        f"relaxed sandbox exited {relaxed.returncode}; "
-        f"stdout={relaxed.stdout!r}; stderr={relaxed.stderr!r}"
-    )
     command = [
         sys.executable,
         "-c",
