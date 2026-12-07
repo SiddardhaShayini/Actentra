@@ -1035,27 +1035,33 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
     map_rule = next(
         line for line in sbpl.splitlines() if line.startswith("(allow file-map-executable")
     )
-    diagnostic_profile_path = temp_dir / "diagnostic.sb"
-    diagnostic_profile_path.write_text(
-        sbpl.replace(read_rule, '(allow file-read* (subpath "/"))').replace(
-            map_rule, '(allow file-map-executable (subpath "/"))'
-        ),
-        encoding="utf-8",
-    )
-    diagnostic = subprocess.run(  # noqa: S603
-        [
-            "/usr/bin/sandbox-exec",
-            "-f",
-            str(diagnostic_profile_path),
-            sys.executable,
-            "-c",
-            "print('sandbox-diagnostic-ok')",
-        ],
-        capture_output=True,
-        check=False,
-        text=True,
-        cwd=workspace,
-    )
+    profiles = {
+        "strict": sbpl,
+        "broad_read": sbpl.replace(read_rule, '(allow file-read* (subpath "/"))'),
+        "broad_map": sbpl.replace(map_rule, '(allow file-map-executable (subpath "/"))'),
+        "broad_read_and_map": sbpl.replace(
+            read_rule, '(allow file-read* (subpath "/"))'
+        ).replace(map_rule, '(allow file-map-executable (subpath "/"))'),
+    }
+    profile_probes: dict[str, tuple[int, str, str]] = {}
+    for label, probe_sbpl in profiles.items():
+        probe_profile = temp_dir / f"{label}.sb"
+        probe_profile.write_text(probe_sbpl, encoding="utf-8")
+        probe = subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/sandbox-exec",
+                "-f",
+                str(probe_profile),
+                sys.executable,
+                "-c",
+                "print('sandbox-diagnostic-ok')",
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            cwd=workspace,
+        )
+        profile_probes[label] = (probe.returncode, probe.stdout, probe.stderr)
     host_secret = tmp_path / "host-secret.txt"
     host_secret.write_text("not-for-worker", encoding="utf-8")
     outside_write = tmp_path / "host-write.txt"
@@ -1103,17 +1109,12 @@ def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Pa
             / "MacOS"
             / "Python"
         )
-        broad_read_probe = (
-            diagnostic.returncode,
-            diagnostic.stdout,
-            diagnostic.stderr,
-        )
         assert return_code == 0, (
             f"worker exited {return_code}; stdout={stdout!r}; stderr={stderr!r}; "
             f"python={sys.executable!r}; base_prefix={sys.base_prefix!r}; "
             f"framework_python_exists={framework_python.is_file()}; "
             f"process_exec_rule={process_exec_rule!r}; "
-            f"broad_read_probe={broad_read_probe!r}"
+            f"profile_probes={profile_probes!r}"
         )
         assert "host-read-denied" in stdout
         assert "host-write-denied" in stdout
