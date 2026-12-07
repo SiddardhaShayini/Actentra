@@ -43,6 +43,11 @@ from actentra_core.identity import (
     get_default_delegation_registry,
     resolve_http_caller_context,
 )
+from actentra_gateway.protocol import (
+    GatewayProtocolError,
+    build_gateway_response,
+    parse_gateway_request,
+)
 from actentra_gateway.services import AppServices, ExecutorRegistry
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB bound on HTTP request body
@@ -208,6 +213,7 @@ ROUTE_SCOPE_MATRIX: dict[tuple[str, str], tuple[str, ...]] = {
     ("GET", "/v1/metrics"): ("system:metrics", "metrics:read", "operator:access"),
     # POST routes (state-mutating action authorization)
     ("POST", "/v1/crossings"): ("crossings:submit", "crossings:propose", "crossings:evaluate"),
+    ("POST", "/v1/protocol/execute"): ("crossings:propose", "crossings:execute"),
     ("POST", "/v1/crossings/*/approve"): ("crossings:approve", "approvals:write"),
     ("POST", "/v1/crossings/*/execute"): ("crossings:execute",),
     ("POST", "/v1/crossings/*/claim"): ("crossings:claim",),
@@ -1277,6 +1283,62 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
             else:
                 status_code = HTTPStatus.OK
             self._send_json(status_code, resp)
+            return
+
+        if path == "/v1/protocol/execute":
+            try:
+                data = self._read_json_body()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid body: {exc}"})
+                return
+
+            try:
+                caller_ctx = self._get_caller_context()
+            except IdentitySecurityError as exc:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": str(exc), "code": "unauthorized_principal"},
+                )
+                return
+
+            try:
+                adapter_req, execute, crossing_payload = parse_gateway_request(
+                    data, caller_context=caller_ctx
+                )
+            except GatewayProtocolError as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": str(exc), "code": exc.code, "details": exc.details},
+                )
+                return
+
+            if (
+                execute
+                and not caller_ctx.has_scope("crossings:execute")
+                and not caller_ctx.is_trusted_operator
+            ):
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": (
+                            f"Principal '{caller_ctx.principal_id}' lacks "
+                            "'crossings:execute' scope"
+                        ),
+                        "code": "insufficient_scope",
+                    },
+                )
+                return
+
+            resp = services.submit_crossing(
+                crossing_payload, execute=execute, caller_context=caller_ctx
+            )
+            proto_resp = build_gateway_response(
+                request_id=adapter_req.call_id, crossing_resp=resp
+            )
+            if "error" in resp and str(resp.get("rule_id", "")).startswith("identity:"):
+                self._send_json(HTTPStatus.FORBIDDEN, proto_resp)
+            else:
+                self._send_json(HTTPStatus.OK, proto_resp)
             return
 
         if path.startswith("/v1/crossings/") and path.endswith("/approve"):

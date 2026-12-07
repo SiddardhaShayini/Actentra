@@ -11,8 +11,10 @@ from actentra.adapters.function_calling import (
     _infer_verb_from_name,
 )
 from actentra.boundary import Boundary
+from actentra_core.adapters import AdapterRequest
 from actentra_core.envelope import ProvenanceItem
 from actentra_core.identity import CallerContext
+from actentra_core.schema import validate_schema_definition
 
 ResourceFn = Callable[[dict[str, Any]], str]
 
@@ -31,7 +33,11 @@ class LangChainToolWrapper:
         provenance: list[ProvenanceItem] | tuple[ProvenanceItem, ...] = (),
         user_goal: str | None = None,
         caller_context: CallerContext | None = None,
+        input_schema: dict[str, Any] | None = None,
     ) -> None:
+        if input_schema is not None:
+            validate_schema_definition(input_schema)
+        self._input_schema = input_schema
         self._underlying = tool
         self._boundary = boundary
         fallback_name = getattr(tool, "__name__", "unnamed_tool")
@@ -128,16 +134,30 @@ class LangChainToolWrapper:
             extra_call_kwargs["config"] = config
 
         effective_ctx = caller_context or self._caller_context
-        return self._boundary.execute(
+        adapter_req = AdapterRequest(
+            adapter_id="first_party:langchain",
+            adapter_version="1.0.0",
+            source_protocol="langchain",
+            adapter_trust="first_party_verified",
+            call_id=f"lc:{self.name}",
+            session_id=self._boundary._session_id,
+            agent_id=self._boundary._agent_id,
             tool=self.name,
             verb=self.verb,
             resource=resource,
             params=args_dict,
-            fn=lambda _env, _dec: self._execute_underlying(input, extra_call_kwargs),
             provenance=self._provenance,
             user_goal=self._user_goal,
-            caller_context=effective_ctx,
+            framework=self._boundary._framework,
+            model=self._boundary._model,
             idempotency_key=idempotency_key,
+            caller_context=effective_ctx,
+        )
+        return self._boundary.execute_request(
+            adapter_req,
+            input_schema=self._input_schema,
+            fn=lambda _env, _dec: self._execute_underlying(input, extra_call_kwargs),
+            caller_context=effective_ctx,
             raise_on_postcondition_failure=True,
         )
 

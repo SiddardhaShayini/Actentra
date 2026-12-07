@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
 from actentra.secrets import SecretsBroker
+from actentra_core.adapters import (
+    AdapterRequest,
+    normalize_adapter_request,
+)
 from actentra_core.canonicalize import (
     CanonicalizationError,
     canonicalize_windows_path,
@@ -859,6 +863,46 @@ class Boundary:
             self._store.record_decision(envelope, shadow_dec)
 
         return decision
+
+    def execute_request(
+        self,
+        request: AdapterRequest | dict[str, Any],
+        *,
+        fn: Callable[[ActionEnvelope, Decision], Any],
+        input_schema: dict[str, Any] | None = None,
+        warrant: Warrant | dict[str, Any] | None = None,
+        verify_postcondition: bool | None = None,
+        postcondition_claim: str | None = None,
+        postcondition_expected_digest: str | None = None,
+        raise_on_postcondition_failure: bool = False,
+        strict_postconditions: bool = False,
+        caller_context: CallerContext | None = None,
+    ) -> Any:
+        """Validate a versioned AdapterRequest v1, normalize it, and execute via Boundary."""
+        normalized = normalize_adapter_request(request, input_schema=input_schema)
+        req_caller = (
+            caller_context
+            if caller_context is not None
+            else (request.caller_context if isinstance(request, AdapterRequest) else None)
+        )
+        return self.execute(
+            tool=normalized.action.tool,
+            verb=normalized.action.verb,
+            resource=normalized.action.resource,
+            params=normalized.action.params,
+            fn=fn,
+            user_goal=normalized.intent.user_goal if normalized.intent else None,
+            declared_by=normalized.intent.declared_by if normalized.intent else "agent",
+            provenance=normalized.provenance,
+            warrant=warrant,
+            idempotency_key=normalized.action.idempotency_key,
+            verify_postcondition=verify_postcondition,
+            postcondition_claim=postcondition_claim,
+            postcondition_expected_digest=postcondition_expected_digest,
+            raise_on_postcondition_failure=raise_on_postcondition_failure,
+            strict_postconditions=strict_postconditions,
+            caller_context=req_caller,
+        )
 
     def execute(
         self,

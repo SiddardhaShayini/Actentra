@@ -1,5 +1,12 @@
 """Actentra core deterministic authorization and receipt kernel."""
 
+from actentra_core.adapters import (
+    ADAPTER_CONTRACT_VERSION,
+    AdapterRequest,
+    AdapterResponse,
+    AdapterValidationError,
+    normalize_adapter_request,
+)
 from actentra_core.budgets import SessionBudgetConfig, SessionBudgetTracker
 from actentra_core.canary import CanaryDiffItem, CanarySummary, run_policy_canary
 from actentra_core.canonicalize import (
@@ -158,6 +165,11 @@ from actentra_core.reporting import (
     render_html_report,
 )
 from actentra_core.risk import assess_risk
+from actentra_core.schema import (
+    SchemaValidationError,
+    validate_json_schema,
+    validate_schema_definition,
+)
 from actentra_core.verdict import Decision, Verdict
 from actentra_core.version import (
     PACKAGE_NAME,
@@ -176,7 +188,11 @@ from actentra_core.warrants import (
 )
 
 __all__ = [
+    "ADAPTER_CONTRACT_VERSION",
     "ActionEnvelope",
+    "AdapterRequest",
+    "AdapterResponse",
+    "AdapterValidationError",
     "ActionLifecycleRecord",
     "ActionLifecycleState",
     "ActionSpec",
@@ -247,6 +263,7 @@ __all__ = [
     "ResourceConflictError",
     "ResourceLease",
     "RuleMatch",
+    "SchemaValidationError",
     "SecurityProfile",
     "SessionBudgetConfig",
     "SessionRecord",
@@ -309,6 +326,7 @@ __all__ = [
     "load_policy_yaml",
     "make_local_caller_context",
     "match_resource_pattern",
+    "normalize_adapter_request",
     "parse_policy_dict",
     "render_html_report",
     "resolve_http_caller_context",
@@ -316,8 +334,10 @@ __all__ = [
     "run_policy_canary",
     "sanitize_operational_data",
     "sign_checkpoint",
+    "validate_json_schema",
     "validate_lifecycle_transition",
     "validate_production_trust_configuration",
+    "validate_schema_definition",
     "verify_checkpoint",
     "verify_log",
     "verify_warrant",
