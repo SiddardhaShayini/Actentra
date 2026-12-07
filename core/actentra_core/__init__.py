@@ -58,6 +58,7 @@ from actentra_core.envelope import (
     ProvenanceItem,
     build_envelope,
     compute_action_hash,
+    compute_approval_context_hash,
     generate_crossing_id,
 )
 from actentra_core.evidence import (
@@ -276,6 +277,7 @@ __all__ = [
     "canonicalize_unicode",
     "canonicalize_windows_path",
     "compute_action_hash",
+    "compute_approval_context_hash",
     "compute_evidence_hash",
     "compute_handoff_hash",
     "compute_key_id",

@@ -169,6 +169,53 @@ def compute_action_hash(
     return hash_canonical(payload)
 
 
+def compute_approval_context_hash(
+    *,
+    envelope: ActionEnvelope | None = None,
+    canonical_hash: str | None = None,
+    provenance: tuple[ProvenanceItem, ...] | list[ProvenanceItem] = (),
+    intent: IntentInfo | None = None,
+    policy_version: str | None = None,
+) -> str:
+    """Compute versioned canonical SHA-256 hash of security-relevant approval context.
+
+    Binds the action identity (`canonical_hash`) together with security-relevant
+    authorization context: `provenance`, derived `max_taint`, declared `intent`,
+    and optional `policy_version`. Descriptive caller-supplied labels (`framework`,
+    `model`) are intentionally excluded unless bound by policy.
+    """
+    if envelope is not None:
+        eff_canon = envelope.canonical_hash
+        eff_prov = envelope.provenance
+        eff_taint = envelope.max_taint
+        eff_intent = envelope.intent
+    else:
+        if not canonical_hash:
+            raise EnvelopeError("canonical_hash is required when envelope is not provided")
+        eff_canon = canonical_hash
+        eff_prov = tuple(provenance)
+        trusts = {item.trust for item in eff_prov}
+        if not eff_prov:
+            eff_taint = "trusted"
+        elif "untrusted" in trusts:
+            eff_taint = "untrusted"
+        elif "unknown" in trusts:
+            eff_taint = "unknown"
+        else:
+            eff_taint = "trusted"
+        eff_intent = intent
+
+    payload = {
+        "approval_context_version": "1",
+        "canonical_hash": eff_canon,
+        "max_taint": eff_taint,
+        "provenance": [p.to_dict() for p in eff_prov],
+        "intent": eff_intent.to_dict() if eff_intent is not None else None,
+        "policy_version": policy_version,
+    }
+    return hash_canonical(payload)
+
+
 def build_envelope(
     *,
     tool: str,

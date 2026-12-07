@@ -151,8 +151,30 @@ class MCPStdioProxy:
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC message from the MCP client."""
-        method = msg.get("method")
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: message must be a JSON object",
+                },
+            }
         req_id = msg.get("id")
+        if msg.get("jsonrpc") != "2.0":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"},
+            }
+
+        method = msg.get("method")
+        if not isinstance(method, str) or not method.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32600, "message": "Invalid Request: missing string method"},
+            }
 
         if method != "tools/call":
             # Forward non-call MCP messages (initialize, tools/list, notifications)
@@ -173,14 +195,34 @@ class MCPStdioProxy:
             }
 
         raw_name = params.get("name")
-        raw_args = params.get("arguments") or {}
-        if not isinstance(raw_name, str) or not raw_name.strip() or not isinstance(raw_args, dict):
+        if not isinstance(raw_name, str) or not raw_name.strip():
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {
                     "code": -32602,
-                    "message": "tools/call requires string name and object arguments",
+                    "message": "tools/call requires non-empty string 'name'",
+                },
+            }
+
+        if "arguments" not in params:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": "tools/call requires 'arguments' object",
+                },
+            }
+
+        raw_args = params["arguments"]
+        if not isinstance(raw_args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": "tools/call requires 'arguments' to be a JSON object",
                 },
             }
 

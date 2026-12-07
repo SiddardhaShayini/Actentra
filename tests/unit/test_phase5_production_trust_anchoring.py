@@ -27,7 +27,7 @@ from actentra_core.checkpoints import (
     create_key_record,
     generate_ed25519_keypair,
 )
-from actentra_core.identity import MTLSPrincipalRegistry
+from actentra_core.identity import MTLSPrincipalRegistry, make_local_caller_context
 from actentra_core.policy import load_policy_yaml
 from actentra_core.receipts import ReceiptStore
 from actentra_gateway.http_service import DeploymentMode, create_gateway_server
@@ -238,6 +238,7 @@ def test_checkpoint_tampering_rollback_key_rotation_and_revocation(tmp_path: Pat
     ring = KeyRing([rec1])
     anchor = FileCheckpointAnchor(tmp_path / "anchor")
 
+    op_ctx = make_local_caller_context("operator")
     svc = AppServices(
         boundary,
         security_profile=SecurityProfile.EXTERNAL_PRODUCTION,
@@ -249,13 +250,14 @@ def test_checkpoint_tampering_rollback_key_rotation_and_revocation(tmp_path: Pat
             "tool": "fs.read",
             "verb": "read",
             "resource": f"path:{native_absolute_path('w/a.txt')}",
-        }
+        },
+        caller_context=op_ctx,
     )
-    cp1 = svc.create_checkpoint(priv1)
+    cp1 = svc.create_checkpoint(priv1, caller_context=op_ctx)
     assert cp1.checkpoint_seq == 1
 
     # Valid anchored trail
-    ver_ok = svc.verify_audit_log()
+    ver_ok = svc.verify_audit_log(caller_context=op_ctx)
     assert ver_ok["ok"] is True
     assert ver_ok["externally_anchored"] is True
     assert ver_ok["checkpoints_verified"] == 1
@@ -270,16 +272,17 @@ def test_checkpoint_tampering_rollback_key_rotation_and_revocation(tmp_path: Pat
             "tool": "fs.read",
             "verb": "read",
             "resource": f"path:{native_absolute_path('w/b.txt')}",
-        }
+        },
+        caller_context=op_ctx,
     )
-    cp2 = svc.create_checkpoint(priv2)
+    cp2 = svc.create_checkpoint(priv2, caller_context=op_ctx)
     assert cp2.checkpoint_seq == 2
-    assert svc.verify_audit_log()["ok"] is True
+    assert svc.verify_audit_log(caller_context=op_ctx)["ok"] is True
 
     # Signing with retired/revoked key1 after revocation fails closed
     ring.revoke_key(rec1.key_id, reason="rotated_and_revoked")
     with pytest.raises(CheckpointError, match="rejected by key ring"):
-        svc.create_checkpoint(priv1)
+        svc.create_checkpoint(priv1, caller_context=op_ctx)
 
     # Tamper with checkpoint #2 signature on anchor -> fail closed
     cp_files = sorted((tmp_path / "anchor").glob("checkpoint_00000002_*.json"))
@@ -287,7 +290,7 @@ def test_checkpoint_tampering_rollback_key_rotation_and_revocation(tmp_path: Pat
     raw_cp["head_hash"] = "sha256:" + "0" * 64
     cp_files[0].write_text(json.dumps(raw_cp), encoding="utf-8")
 
-    ver_bad = svc.verify_audit_log()
+    ver_bad = svc.verify_audit_log(caller_context=op_ctx)
     assert ver_bad["ok"] is False
     assert ver_bad["externally_anchored"] is False
     assert ver_bad["divergence_type"] == "SIGNATURE_FORGERY"
@@ -312,17 +315,22 @@ def test_audit_outputs_do_not_leak_secrets(tmp_path: Path) -> None:
     priv_pem, pub_pem = generate_ed25519_keypair()
     ring = KeyRing([create_key_record(pub_pem)])
     anchor = FileCheckpointAnchor(tmp_path / "anchor")
+    op_ctx = make_local_caller_context("operator")
     svc = AppServices(
         boundary,
         security_profile=SecurityProfile.CONTROLLED_PILOT,
         checkpoint_anchor=anchor,
         key_ring=ring,
     )
-    svc.create_checkpoint(priv_pem)
+    svc.create_checkpoint(priv_pem, caller_context=op_ctx)
 
-    bundle: dict[str, Any] = svc.export_audit_bundle()
+    bundle: dict[str, Any] = svc.export_audit_bundle(caller_context=op_ctx)
     serialized = json.dumps(
-        {"health": svc.get_health(), "verify": svc.verify_audit_log(), "bundle": bundle}
+        {
+            "health": svc.get_health(),
+            "verify": svc.verify_audit_log(caller_context=op_ctx),
+            "bundle": bundle,
+        }
     )
     assert "PRIVATE KEY" not in serialized
     assert priv_pem.decode("utf-8") not in serialized

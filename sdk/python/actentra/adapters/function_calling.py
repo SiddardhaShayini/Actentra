@@ -502,26 +502,73 @@ class FunctionCallAdapter:
         and direct format:
             {"name": "...", "arguments": {...}}
         """
+        if not isinstance(tool_call, dict):
+            err_msg = f"Invalid tool_call payload type {type(tool_call).__name__}; expected dict"
+            if self._raise_on_blocked:
+                raise TypeError(err_msg)
+            return self._error_response("call_default", err_msg)
+
         call_id = str(tool_call.get("id") or "call_default")
 
-        # Resolve name & arguments from either format
-        fn_part = tool_call.get("function")
-        if isinstance(fn_part, dict):
-            raw_name = str(fn_part.get("name", ""))
-            raw_args = fn_part.get("arguments", {})
+        # Resolve name & arguments from either OpenAI or direct format (strictly, no coercion)
+        if "function" in tool_call:
+            fn_part = tool_call.get("function")
+            if not isinstance(fn_part, dict):
+                err_msg = "Invalid 'function' field in tool_call; expected object"
+                if self._raise_on_blocked:
+                    raise ValueError(err_msg)
+                return self._error_response(call_id, err_msg)
+            raw_name_val = fn_part.get("name")
+            has_args = "arguments" in fn_part
+            raw_args = fn_part.get("arguments")
         else:
-            raw_name = str(tool_call.get("name", ""))
-            raw_args = tool_call.get("arguments", {})
+            raw_name_val = tool_call.get("name")
+            has_args = "arguments" in tool_call
+            raw_args = tool_call.get("arguments")
+
+        if not isinstance(raw_name_val, str) or not raw_name_val.strip():
+            err_msg = "Missing or invalid tool name; expected non-empty string"
+            if self._raise_on_blocked:
+                raise ValueError(err_msg)
+            return self._error_response(call_id, err_msg)
+        raw_name = raw_name_val
+
+        if not has_args:
+            err_msg = f"Missing 'arguments' for tool '{raw_name}'"
+            if self._raise_on_blocked:
+                raise ValueError(err_msg)
+            return self._error_response(call_id, err_msg)
 
         if isinstance(raw_args, str):
+            if not raw_args.strip():
+                err_msg = "Invalid tool arguments: empty string is not a JSON object"
+                if self._raise_on_blocked:
+                    raise ValueError(err_msg)
+                return self._error_response(call_id, err_msg)
             try:
-                args = json.loads(raw_args) if raw_args.strip() else {}
+                decoded_args = json.loads(raw_args)
             except json.JSONDecodeError as exc:
+                if self._raise_on_blocked:
+                    raise ValueError(f"Invalid JSON in tool arguments: {exc}") from exc
                 return self._error_response(call_id, f"Invalid JSON in tool arguments: {exc}")
+            if not isinstance(decoded_args, dict):
+                err_msg = (
+                    f"Invalid tool arguments: JSON must decode to an object, "
+                    f"got {type(decoded_args).__name__}"
+                )
+                if self._raise_on_blocked:
+                    raise ValueError(err_msg)
+                return self._error_response(call_id, err_msg)
+            args = decoded_args
         elif isinstance(raw_args, dict):
             args = dict(raw_args)
         else:
-            args = {}
+            err_msg = (
+                f"Invalid tool arguments type {type(raw_args).__name__}; expected JSON object"
+            )
+            if self._raise_on_blocked:
+                raise TypeError(err_msg)
+            return self._error_response(call_id, err_msg)
 
         tool_obj = self._tools.get(raw_name)
         if tool_obj is None:
