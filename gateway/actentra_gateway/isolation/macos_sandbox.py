@@ -66,11 +66,10 @@ def _build_seatbelt_profile(
     read_paths: list[Path] = [
         *executable_paths,
         cwd,
-        Path("/Library/Preferences"),
-        Path("/Library/Apple"),
-        Path("/private/var/db/timezone"),
-        Path("/private/var/db/dyld"),
+        Path("/Library"),
+        Path("/private/var/db"),
         Path("/private/var/run"),
+        Path("/private/var/select"),
         Path("/dev/fd"),
     ]
     base_prefix_path = Path(sys.base_prefix)
@@ -89,11 +88,14 @@ def _build_seatbelt_profile(
         write_paths.append(profile.sqlite_db_path.parent)
 
     read_literals = [
+        Path("/"),
         Path("/dev/null"),
         Path("/dev/zero"),
         Path("/dev/random"),
         Path("/dev/urandom"),
         Path("/dev/dtracehelper"),
+        Path("/dev/autofs_nowait"),
+        Path("/dev/tty"),
     ]
     write_literals = [
         Path("/dev/null"),
