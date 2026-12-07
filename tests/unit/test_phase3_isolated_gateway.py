@@ -39,6 +39,7 @@ from actentra_gateway.broker import ExecutionBroker
 from actentra_gateway.http_service import create_gateway_server
 from actentra_gateway.isolation import (
     LinuxNamespaceSandbox,
+    MacOSSeatbeltSandbox,
     SandboxedProcess,
     SandboxViolationError,
     Tier2MicroVMSandbox,
@@ -48,6 +49,7 @@ from actentra_gateway.isolation import (
     check_tier2_availability,
     get_current_integrity_rid,
     protect_control_directory,
+    select_tier1_sandbox,
 )
 from actentra_gateway.services import AppServices
 from actentra_gateway.worker import WorkerRuntime
@@ -848,6 +850,146 @@ def test_linux_sandbox_fails_closed_on_non_linux_and_tier2_fails_closed(tmp_path
     if not sys.platform.startswith("linux"):
         with pytest.raises(SandboxViolationError, match="cannot run on platform"):
             LinuxNamespaceSandbox().spawn(["python"], profile=prof, env={}, cwd=tmp_path)
+
+
+def test_linux_user_namespace_maps_root_to_the_launching_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from actentra_gateway.isolation.linux_sandbox import _map_user_namespace_ids
+
+    writes: list[tuple[str, str]] = []
+
+    class _CaptureFile:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+        def __enter__(self) -> _CaptureFile:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def write(self, content: str) -> int:
+            writes.append((self.path, content))
+            return len(content)
+
+    def fake_open(path: str, mode: str, *, encoding: str) -> _CaptureFile:
+        assert mode == "w"
+        assert encoding == "ascii"
+        return _CaptureFile(path)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    _map_user_namespace_ids(501, 20)
+
+    assert writes == [
+        ("/proc/self/setgroups", "deny"),
+        ("/proc/self/uid_map", "0 501 1"),
+        ("/proc/self/gid_map", "0 20 1"),
+    ]
+
+
+def test_macos_seatbelt_profile_limits_worker_access(tmp_path: Path) -> None:
+    from actentra_gateway.isolation.macos_sandbox import (
+        _build_seatbelt_profile,
+        _sbpl_literal,
+    )
+
+    workspace = tmp_path / "workspace"
+    control_dir = tmp_path / "control"
+    temp_dir = tmp_path / "temp"
+    sqlite_dir = tmp_path / "sqlite"
+    profile = WorkerCapabilityProfile(
+        worker_id="macos-profile",
+        allowed_tools=("fs.read",),
+        workspace_root=workspace,
+        control_dir=control_dir,
+        temp_dir=temp_dir,
+        sqlite_db_path=sqlite_dir / "app.db",
+    )
+    sbpl = _build_seatbelt_profile(
+        profile=profile,
+        executable=Path("/usr/bin/python3"),
+        cwd=workspace,
+        pythonpath=str(tmp_path / "source"),
+    )
+
+    assert "(deny default)" in sbpl
+    assert "(allow network-outbound)" not in sbpl
+    quoted_control_dir = _sbpl_literal(str(control_dir.resolve()))
+    quoted_workspace = _sbpl_literal(str(workspace.resolve()))
+    quoted_source = _sbpl_literal(str((tmp_path / "source").resolve()))
+    assert f"(deny file-read* file-write* (subpath {quoted_control_dir}))" in sbpl
+    assert f"(allow file-write* (subpath {quoted_workspace})" in sbpl
+    assert f"(subpath {quoted_workspace})" not in next(
+        line for line in sbpl.splitlines() if line.startswith("(allow file-map-executable")
+    )
+    assert f"(subpath {quoted_source})" in next(
+        line for line in sbpl.splitlines() if line.startswith("(allow file-map-executable")
+    )
+
+
+def test_tier1_sandbox_selects_macos_seatbelt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("actentra_gateway.isolation.sys.platform", "darwin")
+
+    assert isinstance(select_tier1_sandbox(), MacOSSeatbeltSandbox)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt behavior is tested on macOS")
+def test_macos_seatbelt_enforces_workspace_and_host_file_boundaries(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    temp_dir = tmp_path / "worker-temp"
+    temp_dir.mkdir()
+    host_secret = tmp_path / "host-secret.txt"
+    host_secret.write_text("not-for-worker", encoding="utf-8")
+    outside_write = tmp_path / "host-write.txt"
+    workspace_write = workspace / "worker-write.txt"
+    command = [
+        sys.executable,
+        "-c",
+        "\n".join(
+            [
+                "from pathlib import Path",
+                f"secret = Path({str(host_secret)!r})",
+                f"outside = Path({str(outside_write)!r})",
+                f"inside = Path({str(workspace_write)!r})",
+                "try:",
+                "    secret.read_text(encoding='utf-8')",
+                "except OSError:",
+                "    print('host-read-denied')",
+                "else:",
+                "    print('host-read-allowed')",
+                "try:",
+                "    outside.write_text('escape', encoding='utf-8')",
+                "except OSError:",
+                "    print('host-write-denied')",
+                "else:",
+                "    print('host-write-allowed')",
+                "inside.write_text('workspace-ok', encoding='utf-8')",
+            ]
+        ),
+    ]
+    sandbox_proc = MacOSSeatbeltSandbox().spawn(
+        command,
+        profile=WorkerCapabilityProfile(
+            worker_id="macos-boundary",
+            allowed_tools=("fs.read",),
+            workspace_root=workspace,
+            control_dir=tmp_path / "control",
+            temp_dir=temp_dir,
+        ),
+        env=dict(os.environ),
+        cwd=workspace,
+    )
+    try:
+        assert sandbox_proc.wait(timeout=10.0) == 0
+        stdout = sandbox_proc.stdout.read().decode("utf-8")
+        assert "host-read-denied" in stdout
+        assert "host-write-denied" in stdout
+        assert workspace_write.read_text(encoding="utf-8") == "workspace-ok"
+        assert not outside_write.exists()
+    finally:
+        sandbox_proc.cleanup()
 
 
 def test_http_gateway_server_routes_protocol_through_broker(tmp_path: Path) -> None:

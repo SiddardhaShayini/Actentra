@@ -26,8 +26,8 @@ Trust and process separation:
 | Execution space | In-process Python callables / executors | Separate OS-sandboxed subprocess per action (`python -m actentra_gateway.worker`) |
 | Policy & receipt authority | Shared Python process with caller | Isolated in Broker control plane; workers have no access |
 | Secret access | `SecretsBroker` instance in process | Broker holds full `SecretsBroker`; worker receives only `scoped_secrets` referenced by `decision.constraints["secret_headers"]` |
-| Filesystem control | Python-level `LocalFSExecutor` root check | Executor path check **plus** OS sandbox (Windows MIC/ACL/AppContainer; Linux namespaces + Landlock LSM) |
-| Process / memory caps | Caller host OS limits | Win32 Job Objects (`ActiveProcessLimit`, `ProcessMemoryLimit`) / POSIX `rlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`) |
+| Filesystem control | Python-level `LocalFSExecutor` root check | Executor path check **plus** OS sandbox (Windows MIC/ACL/AppContainer; Linux namespaces + Landlock LSM; macOS Seatbelt) |
+| Process / memory caps | Caller host OS limits | Win32 Job Objects (`ActiveProcessLimit`, `ProcessMemoryLimit`) / Linux POSIX `rlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`); macOS Seatbelt does not enforce these limits |
 | Arbitrary Python callbacks | Supported | Disallowed in isolated workers |
 | Silent fallback to Mode A | N/A | **Forbidden** (`SandboxViolationError` / failure returns `blocked` or `failure`) |
 
@@ -71,6 +71,7 @@ Every sandbox backend returns an `IsolationGuarantees` descriptor explicitly dec
 | `win32_restricted` | `True` | `True` (when Broker >= Medium IL) | `False` | `False` (executor `ScopedHTTPExecutor`) | `True` (Job Object) | `True` (Job Object) | `True` (`HANDLE_LIST`) | `True` (`CREATE_NO_WINDOW`) |
 | `win32_appcontainer` | `True` | `True` | `True` | `True` (0 network capabilities) | `True` (Job Object) | `True` (Job Object) | `True` (`HANDLE_LIST`) | `True` (`CREATE_NO_WINDOW`) |
 | `linux_namespace_landlock` | `True` | `True` | `True` | `not profile.allow_network` (`CLONE_NEWNET`) | `True` (`RLIMIT_NPROC`) | `True` (`RLIMIT_AS`) | `True` (`close_fds=True`) | `True` |
+| `macos_seatbelt` | `True` | `True` (explicit control-directory deny rule) | `True` | `not profile.allow_network` (deny-by-default) | `False` | `False` | `True` (`close_fds=True`) | `False` |
 
 ### 4.1 Tier 1: Windows 11 (`win32_sandbox.py`)
 
@@ -89,9 +90,16 @@ Every sandbox backend returns an `IsolationGuarantees` descriptor explicitly dec
 
 - **`LinuxNamespaceSandbox`**:
   - Fails closed with `SandboxViolationError` on non-Linux hosts (`sys.platform != "linux"`).
-  - On Linux, applies `unshare(CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWNS | (CLONE_NEWNET if not allow_network))`, POSIX `rlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`), `PR_SET_NO_NEW_PRIVS`, and Landlock LSM path rules (`landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self`).
+  - On Linux, applies `unshare(CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWNS | (CLONE_NEWNET if not allow_network))`, maps namespace root only to the launching UID/GID, grants read access to the configured Python import paths, then applies POSIX `rlimit` (`RLIMIT_AS`, `RLIMIT_CPU`, `RLIMIT_NPROC`, `RLIMIT_FSIZE`), `PR_SET_NO_NEW_PRIVS`, and Landlock LSM path rules (`landlock_create_ruleset` / `landlock_add_rule` / `landlock_restrict_self`).
 
-### 4.3 Tier 2: MicroVM / Hyper-V Interface (`tier2.py`)
+### 4.3 Tier 1: macOS (`macos_sandbox.py`)
+
+- **`MacOSSeatbeltSandbox`**:
+  - Uses the operating system's `sandbox-exec` Seatbelt facility with a generated deny-by-default profile; refuses to run if `sandbox-exec` is unavailable or profile creation fails.
+  - Allows worker execution and runtime/import-path reads, workspace/temp/SQLite-parent writes, and denies the control directory explicitly. Outbound networking is allowed only when requested by the worker profile.
+  - Reports process, memory, and UI limits as not enforced by this backend.
+
+### 4.4 Tier 2: MicroVM / Hyper-V Interface (`tier2.py`)
 
 - `check_tier2_availability()` inspects host virtualization/microVM readiness (`docker`, `wsl`, verified Hyper-V isolation daemon on Windows; `/dev/kvm`, `firecracker` on Linux).
 - `Tier2MicroVMSandbox.spawn()` fails closed with `SandboxViolationError` when prerequisites are unavailable, refusing any silent downgrade to Tier 1 or Mode A.

@@ -13,6 +13,7 @@ from actentra_gateway.isolation.base import (
     WorkerSandbox,
 )
 from actentra_gateway.isolation.linux_sandbox import LinuxNamespaceSandbox
+from actentra_gateway.isolation.macos_sandbox import MacOSSeatbeltSandbox
 from actentra_gateway.isolation.tier2 import (
     Tier2Availability,
     Tier2MicroVMSandbox,
@@ -35,6 +36,8 @@ def select_tier1_sandbox(*, require_appcontainer: bool = False) -> WorkerSandbox
         return Win32RestrictedSandbox()
     if sys.platform.startswith("linux"):
         return LinuxNamespaceSandbox()
+    if sys.platform == "darwin":
+        return MacOSSeatbeltSandbox()
     raise SandboxViolationError(f"No Tier 1 OS sandbox available for platform {sys.platform!r}")
 
 
@@ -42,6 +45,7 @@ __all__ = [
     "IsolationBackendName",
     "IsolationGuarantees",
     "LinuxNamespaceSandbox",
+    "MacOSSeatbeltSandbox",
     "SandboxedProcess",
     "SandboxViolationError",
     "Tier2Availability",

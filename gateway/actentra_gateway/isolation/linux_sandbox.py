@@ -81,6 +81,16 @@ def _landlock_syscalls() -> tuple[int, int, int]:
     return 444, 445, 446
 
 
+def _map_user_namespace_ids(uid: int, gid: int) -> None:
+    """Map namespace root to the launching user before applying filesystem rules."""
+    with open("/proc/self/setgroups", "w", encoding="ascii") as setgroups:
+        setgroups.write("deny")
+    with open("/proc/self/uid_map", "w", encoding="ascii") as uid_map:
+        uid_map.write(f"0 {uid} 1")
+    with open("/proc/self/gid_map", "w", encoding="ascii") as gid_map:
+        gid_map.write(f"0 {gid} 1")
+
+
 def _apply_landlock_rules(
     *,
     ro_paths: tuple[Path, ...],
@@ -89,7 +99,7 @@ def _apply_landlock_rules(
     """Apply Landlock LSM path restrictions in the child process before exec."""
     if sys.platform != "linux":
         return False
-    libc = ctypes.CDLL("libc.so.6", use_last_error=True)
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
     sys_create, sys_add, sys_restrict = _landlock_syscalls()
 
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
@@ -210,6 +220,11 @@ class LinuxNamespaceSandbox:
             Path(sys.base_prefix),
             cwd,
         ]
+        ro_paths.extend(
+            Path(path)
+            for path in env.get("PYTHONPATH", "").split(os.pathsep)
+            if path
+        )
         rw_paths: list[Path] = []
         if profile.workspace_root is not None:
             profile.workspace_root.mkdir(parents=True, exist_ok=True)
@@ -220,15 +235,17 @@ class LinuxNamespaceSandbox:
         if profile.sqlite_db_path is not None:
             rw_paths.append(profile.sqlite_db_path.parent)
 
-        libc = ctypes.CDLL("libc.so.6", use_last_error=True)
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
         def _preexec() -> None:
             # 1. Enter unprivileged user + network + IPC + mount namespaces
             flags = _CLONE_NEWUSER | _CLONE_NEWIPC | _CLONE_NEWNS
             if not profile.allow_network:
                 flags |= _CLONE_NEWNET
+            uid, gid = os.getuid(), os.getgid()
             if libc.unshare(flags) != 0:
                 raise OSError(f"unshare({hex(flags)}) failed: errno={ctypes.get_errno()}")
+            _map_user_namespace_ids(uid, gid)
 
             # 2. Enforce POSIX resource limits
             if profile.max_memory_bytes > 0:
