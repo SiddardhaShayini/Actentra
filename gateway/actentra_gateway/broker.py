@@ -16,6 +16,7 @@ from typing import Any, Literal
 from actentra.boundary import ActionBlockedError, Boundary
 from actentra.secrets import SecretsBroker, SecretsError
 from actentra_core.canonicalize import hash_canonical
+from actentra_core.checkpoints import SecurityProfile
 from actentra_core.claims import ExecutionClaimError
 from actentra_core.context import ContextError, PostconditionSpec, validate_postcondition_semantics
 from actentra_core.envelope import ActionEnvelope, compute_approval_context_hash
@@ -34,6 +35,7 @@ from actentra_core.ipc import (
     write_framed_message,
 )
 from actentra_core.observations import build_observation
+from actentra_core.provenance import compute_provenance_digest
 from actentra_core.verdict import Decision, Verdict
 from actentra_executors.verifiers import WorkspaceFileVerifier
 from actentra_gateway.isolation import (
@@ -44,7 +46,11 @@ from actentra_gateway.isolation import (
     WorkerSandbox,
     select_tier1_sandbox,
 )
-from actentra_gateway.protocol import build_gateway_response, parse_gateway_request
+from actentra_gateway.protocol import (
+    GatewayProtocolError,
+    build_gateway_response,
+    parse_gateway_request,
+)
 from actentra_gateway.services import AppServices
 
 _SECRET_REF_RE = re.compile(r"secret:([a-zA-Z0-9_\-]+)")
@@ -484,6 +490,30 @@ class ExecutionBroker:
                 }
 
             now_ts = time.time()
+            sec_ctx: dict[str, Any] = {
+                "max_taint": envelope.max_taint,
+                "provenance_digest": compute_provenance_digest(envelope.provenance),
+            }
+            if caller_context is not None:
+                sec_ctx.update(
+                    {
+                        "authenticated_principal_id": caller_context.authenticated_identity,
+                        "effective_principal_id": caller_context.effective_principal_id,
+                        "initiating_principal_id": caller_context.original_initiating_principal_id,
+                        "delegating_principal_id": caller_context.delegated_by,
+                        "delegation_grant_id": caller_context.delegation_grant_id,
+                        "auth_method": (
+                            caller_context.credential.auth_method
+                            if caller_context.credential
+                            else None
+                        ),
+                        "auth_assurance": (
+                            caller_context.credential.assurance_level.value
+                            if caller_context.credential
+                            else None
+                        ),
+                    }
+                )
             ipc_req = WorkerExecutionRequest(
                 request_id=request_id,
                 worker_id=worker_id,
@@ -497,6 +527,7 @@ class ExecutionBroker:
                 decision=decision.to_dict(),
                 allowed_tools=profile.allowed_tools,
                 scoped_secrets=scoped_secrets,
+                security_context=sec_ctx,
                 issued_at=now_ts,
                 expires_at=now_ts + self._ipc_ttl_seconds,
                 nonce=generate_ipc_nonce(),
@@ -844,6 +875,12 @@ class ExecutionBroker:
             if caller_context is not None:
                 try:
                     self._services._require_scope_or_operator(caller_context, "crossings:propose")
+                    if caller_context.authenticated:
+                        caller_context.validate_lifecycle(
+                            allow_local_dev=(
+                                self._services.security_profile == SecurityProfile.LOCAL_DEV
+                            )
+                        )
                 except IdentitySecurityError as exc:
                     return {
                         "protocol_version": "1",
@@ -859,9 +896,51 @@ class ExecutionBroker:
                         "error": str(exc),
                     }
 
-            adapter_req, execute, crossing_payload = parse_gateway_request(
-                raw_request, caller_context=caller_context
-            )
+            try:
+                adapter_req, execute, crossing_payload = parse_gateway_request(
+                    raw_request, caller_context=caller_context
+                )
+            except GatewayProtocolError as exc:
+                return {
+                    "protocol_version": "1",
+                    "request_id": str(raw_request.get("request_id", "")),
+                    "crossing_id": "",
+                    "correlation_id": str(raw_request.get("request_id", "")),
+                    "status": "blocked",
+                    "verdict": "deny",
+                    "rule_id": f"identity:{exc.code}",
+                    "executed": False,
+                    "outcome": None,
+                    "receipt_ref": None,
+                    "error": str(exc),
+                }
+
+            if (
+                caller_context is not None
+                and caller_context.authenticated
+                and not caller_context.is_action_allowed_by_delegation(
+                    tool=adapter_req.tool,
+                    verb=adapter_req.verb,
+                    resource=adapter_req.resource,
+                )
+            ):
+                return {
+                    "protocol_version": "1",
+                    "request_id": adapter_req.call_id,
+                    "crossing_id": "",
+                    "correlation_id": adapter_req.call_id,
+                    "status": "blocked",
+                    "verdict": "deny",
+                    "rule_id": "identity:delegation-scope-denied",
+                    "executed": False,
+                    "outcome": None,
+                    "receipt_ref": None,
+                    "error": (
+                        f"Delegation grant for '{caller_context.authenticated_identity}' "
+                        f"does not permit {adapter_req.tool} ({adapter_req.verb}) on "
+                        f"{adapter_req.resource}"
+                    ),
+                }
 
             if (
                 execute
@@ -929,7 +1008,23 @@ class ExecutionBroker:
                 shadow=bool(crossing_resp.get("shadow", False)),
             )
             ctx_hash = compute_approval_context_hash(
-                envelope=envelope, policy_version=decision.policy_version
+                envelope=envelope,
+                policy_version=decision.policy_version,
+                authenticated_principal_id=(
+                    caller_context.authenticated_identity if caller_context else None
+                ),
+                effective_principal_id=(
+                    caller_context.effective_principal_id if caller_context else None
+                ),
+                initiating_principal_id=(
+                    caller_context.original_initiating_principal_id if caller_context else None
+                ),
+                delegating_principal_id=(
+                    caller_context.delegated_by if caller_context else None
+                ),
+                delegation_grant_id=(
+                    caller_context.delegation_grant_id if caller_context else None
+                ),
             )
             dispatch_out = self._dispatch_to_isolated_worker(
                 envelope,

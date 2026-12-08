@@ -21,6 +21,19 @@ _VALID_VERBS: frozenset[str] = frozenset(
 )
 _VALID_TRUST: frozenset[str] = frozenset({"trusted", "untrusted", "unknown"})
 _VALID_DECLARED_BY: frozenset[str] = frozenset({"human", "agent", "system"})
+_VALID_ORIGIN_TYPES: frozenset[str] = frozenset(
+    {
+        "user_input",
+        "app_input",
+        "internal_system",
+        "external_api",
+        "retrieved_document",
+        "tool_output",
+        "agent_output",
+        "untrusted_external",
+        "unknown",
+    }
+)
 
 
 class EnvelopeError(ValueError):
@@ -74,11 +87,51 @@ class IntentInfo:
 class ProvenanceItem:
     source: str
     trust: Literal["trusted", "untrusted", "unknown"] = "unknown"
+    origin_type: str = "unknown"
+    content_digest: str | None = None
+    verified: bool = False
+    issuer: str | None = None
+    parent_ids: tuple[str, ...] = ()
+    transformation: str | None = None
+    item_id: str | None = None
+    provenance_version: str = "1"
 
-    def to_dict(self) -> dict[str, str]:
-        return {
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
             "source": self.source,
             "trust": self.trust,
+        }
+        if self.origin_type != "unknown":
+            d["origin_type"] = self.origin_type
+        if self.content_digest is not None:
+            d["content_digest"] = self.content_digest
+        if self.verified:
+            d["verified"] = self.verified
+        if self.issuer is not None:
+            d["issuer"] = self.issuer
+        if self.parent_ids:
+            d["parent_ids"] = list(self.parent_ids)
+        if self.transformation is not None:
+            d["transformation"] = self.transformation
+        if self.item_id is not None:
+            d["item_id"] = self.item_id
+        if self.provenance_version != "1":
+            d["provenance_version"] = self.provenance_version
+        return d
+
+    def to_canonical_dict(self) -> dict[str, Any]:
+        """Full canonical representation including all Phase 4 provenance fields."""
+        return {
+            "provenance_version": self.provenance_version,
+            "item_id": self.item_id,
+            "source": self.source,
+            "trust": self.trust,
+            "origin_type": self.origin_type,
+            "content_digest": self.content_digest,
+            "verified": self.verified,
+            "issuer": self.issuer,
+            "parent_ids": list(self.parent_ids),
+            "transformation": self.transformation,
         }
 
 
@@ -116,9 +169,12 @@ class ActionEnvelope:
 
     @property
     def max_taint(self) -> str:
-        """Return highest-concern trust label across provenance entries."""
+        """Return highest-concern trust label across provenance entries.
+
+        Unknown/empty provenance never defaults to ``trusted``.
+        """
         if not self.provenance:
-            return "trusted"
+            return "unknown"
         trusts = {item.trust for item in self.provenance}
         if "untrusted" in trusts:
             return "untrusted"
@@ -176,13 +232,18 @@ def compute_approval_context_hash(
     provenance: tuple[ProvenanceItem, ...] | list[ProvenanceItem] = (),
     intent: IntentInfo | None = None,
     policy_version: str | None = None,
+    authenticated_principal_id: str | None = None,
+    effective_principal_id: str | None = None,
+    initiating_principal_id: str | None = None,
+    delegating_principal_id: str | None = None,
+    delegation_grant_id: str | None = None,
 ) -> str:
     """Compute versioned canonical SHA-256 hash of security-relevant approval context.
 
-    Binds the action identity (`canonical_hash`) together with security-relevant
-    authorization context: `provenance`, derived `max_taint`, declared `intent`,
-    and optional `policy_version`. Descriptive caller-supplied labels (`framework`,
-    `model`) are intentionally excluded unless bound by policy.
+    Binds the action identity (``canonical_hash``) together with security-relevant
+    authorization context: ``provenance``, derived ``max_taint``, declared ``intent``,
+    optional ``policy_version``, and (in Phase 4 v2) authenticated/effective/initiating/
+    delegating principal and delegation grant bindings.
     """
     if envelope is not None:
         eff_canon = envelope.canonical_hash
@@ -196,7 +257,7 @@ def compute_approval_context_hash(
         eff_prov = tuple(provenance)
         trusts = {item.trust for item in eff_prov}
         if not eff_prov:
-            eff_taint = "trusted"
+            eff_taint = "unknown"
         elif "untrusted" in trusts:
             eff_taint = "untrusted"
         elif "unknown" in trusts:
@@ -205,14 +266,39 @@ def compute_approval_context_hash(
             eff_taint = "trusted"
         eff_intent = intent
 
-    payload = {
-        "approval_context_version": "1",
-        "canonical_hash": eff_canon,
-        "max_taint": eff_taint,
-        "provenance": [p.to_dict() for p in eff_prov],
-        "intent": eff_intent.to_dict() if eff_intent is not None else None,
-        "policy_version": policy_version,
-    }
+    has_identity_binding = any(
+        val is not None
+        for val in (
+            authenticated_principal_id,
+            effective_principal_id,
+            initiating_principal_id,
+            delegating_principal_id,
+            delegation_grant_id,
+        )
+    )
+    if has_identity_binding:
+        payload: dict[str, Any] = {
+            "approval_context_version": "2",
+            "canonical_hash": eff_canon,
+            "max_taint": eff_taint,
+            "provenance": [p.to_canonical_dict() for p in eff_prov],
+            "intent": eff_intent.to_dict() if eff_intent is not None else None,
+            "policy_version": policy_version,
+            "authenticated_principal_id": authenticated_principal_id,
+            "effective_principal_id": effective_principal_id,
+            "initiating_principal_id": initiating_principal_id,
+            "delegating_principal_id": delegating_principal_id,
+            "delegation_grant_id": delegation_grant_id,
+        }
+    else:
+        payload = {
+            "approval_context_version": "1",
+            "canonical_hash": eff_canon,
+            "max_taint": eff_taint,
+            "provenance": [p.to_dict() for p in eff_prov],
+            "intent": eff_intent.to_dict() if eff_intent is not None else None,
+            "policy_version": policy_version,
+        }
     return hash_canonical(payload)
 
 
@@ -270,9 +356,15 @@ def build_envelope(
         )
 
     prov_tuple = tuple(provenance)
+    if len(prov_tuple) > 64:
+        raise EnvelopeError(f"Provenance item count {len(prov_tuple)} exceeds maximum of 64")
     for item in prov_tuple:
         if item.trust not in _VALID_TRUST:
             raise EnvelopeError(f"Invalid provenance trust: {item.trust!r}")
+        if item.origin_type not in _VALID_ORIGIN_TYPES:
+            raise EnvelopeError(f"Invalid provenance origin_type: {item.origin_type!r}")
+        if len(item.parent_ids) > 16:
+            raise EnvelopeError("Provenance item parent_ids exceeds maximum of 16")
 
     action = ActionSpec(
         tool=clean_tool,

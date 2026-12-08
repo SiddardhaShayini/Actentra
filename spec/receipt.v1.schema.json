@@ -49,6 +49,19 @@
     "error": { "type": ["string", "null"], "maxLength": 1000 },
     "ts": { "type": "string", "format": "date-time" },
     "prev_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-    "entry_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+    "entry_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "initiating_principal_id": { "type": ["string", "null"] },
+    "effective_principal_id": { "type": ["string", "null"] },
+    "delegating_principal_id": { "type": ["string", "null"] },
+    "delegation_grant_id": { "type": ["string", "null"] },
+    "auth_method": { "type": ["string", "null"] },
+    "auth_assurance": { "type": ["string", "null"] },
+    "provenance_digest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
+    "taint_level": { "type": ["string", "null"], "enum": ["trusted", "untrusted", "unknown", null] },
+    "claimed_identity": { "type": ["string", "null"] },
+    "identity_evidence_classification": {
+      "type": "string",
+      "enum": ["authenticated", "caller_claimed_only", "historical_pre_phase4"]
+    }
   }
 }

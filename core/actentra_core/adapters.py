@@ -13,6 +13,11 @@ from actentra_core.envelope import (
     build_envelope,
 )
 from actentra_core.identity import CallerContext
+from actentra_core.provenance import (
+    ProvenanceError,
+    sanitize_caller_provenance,
+    validate_provenance_chain,
+)
 from actentra_core.schema import SchemaValidationError, validate_json_schema
 
 ADAPTER_CONTRACT_VERSION = "1"
@@ -80,6 +85,14 @@ _ADAPTER_REQUEST_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "source": {"type": "string", "minLength": 1},
                     "trust": {"type": "string", "enum": ["trusted", "untrusted", "unknown"]},
+                    "origin_type": {"type": "string", "minLength": 1},
+                    "content_digest": {"type": ["string", "null"]},
+                    "verified": {"type": "boolean"},
+                    "issuer": {"type": ["string", "null"]},
+                    "parent_ids": {"type": "array", "items": {"type": "string"}},
+                    "transformation": {"type": ["string", "null"]},
+                    "item_id": {"type": ["string", "null"]},
+                    "provenance_version": {"type": "string"},
                 },
             },
         },
@@ -221,7 +234,20 @@ def _coerce_adapter_request(raw: AdapterRequest | dict[str, Any]) -> AdapterRequ
 
     prov_list: list[ProvenanceItem] = []
     for item in raw.get("provenance", []):
-        prov_list.append(ProvenanceItem(source=item["source"], trust=item["trust"]))
+        prov_list.append(
+            ProvenanceItem(
+                source=item["source"],
+                trust=item["trust"],
+                origin_type=str(item.get("origin_type", "unknown")),
+                content_digest=item.get("content_digest"),
+                verified=bool(item.get("verified", False)),
+                issuer=item.get("issuer"),
+                parent_ids=tuple(str(p) for p in item.get("parent_ids", ())),
+                transformation=item.get("transformation"),
+                item_id=item.get("item_id"),
+                provenance_version=str(item.get("provenance_version", "1")),
+            )
+        )
 
     raw_decl = raw.get("declared_by", "agent")
     decl_val: Literal["human", "agent", "system"] = (
@@ -295,13 +321,26 @@ def normalize_adapter_request(
                 code="malformed_input",
             )
 
-    # Enforce provenance trust ceiling for untrusted external adapters
-    effective_prov: list[ProvenanceItem] = []
-    for p in req.provenance:
-        if req.adapter_trust == "untrusted_external" and p.trust == "trusted":
-            effective_prov.append(ProvenanceItem(source=p.source, trust="unknown"))
+    # Enforce provenance bounds and trust ceiling for untrusted/non-operator adapters
+    try:
+        validate_provenance_chain(req.provenance)
+        allow_verified_trusted = req.adapter_trust == "first_party_verified" or (
+            req.adapter_trust == "integrator_supplied"
+            and (req.caller_context is None or req.caller_context.is_trusted_operator)
+        )
+        if req.adapter_trust == "untrusted_external":
+            allow_verified_trusted = False
+        if not allow_verified_trusted:
+            effective_prov = list(
+                sanitize_caller_provenance(req.provenance, allow_verified_trusted=False)
+            )
         else:
-            effective_prov.append(p)
+            effective_prov = list(req.provenance)
+    except ProvenanceError as exc:
+        raise AdapterValidationError(
+            f"Provenance validation failed: {exc}",
+            code="malformed_input",
+        ) from exc
 
     if req.adapter_trust == "untrusted_external" and not effective_prov:
         effective_prov.append(
