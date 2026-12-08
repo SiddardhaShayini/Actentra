@@ -77,6 +77,14 @@ _GATEWAY_REQUEST_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "source": {"type": "string", "minLength": 1},
                     "trust": {"type": "string", "enum": ["trusted", "untrusted", "unknown"]},
+                    "origin_type": {"type": "string", "minLength": 1},
+                    "content_digest": {"type": ["string", "null"]},
+                    "verified": {"type": "boolean"},
+                    "issuer": {"type": ["string", "null"]},
+                    "parent_ids": {"type": "array", "items": {"type": "string"}},
+                    "transformation": {"type": ["string", "null"]},
+                    "item_id": {"type": ["string", "null"]},
+                    "provenance_version": {"type": "string"},
                 },
             },
         },
@@ -137,12 +145,34 @@ def parse_gateway_request(
 
     # Identity comes from transport-authenticated caller_context when available
     if caller_context is not None and caller_context.authenticated:
-        agent_id = str(agent_obj.get("id") or caller_context.principal_id)
+        requested_agent = agent_obj.get("id")
+        if requested_agent is not None:
+            req_agent_str = str(requested_agent)
+            if not caller_context.is_agent_allowed(req_agent_str):
+                raise GatewayProtocolError(
+                    f"Authenticated principal '{caller_context.authenticated_identity}' "
+                    f"is not authorized to act as agent '{req_agent_str}'",
+                    code="unauthorized_identity",
+                )
+            agent_id = req_agent_str
+        else:
+            agent_id = caller_context.effective_principal_id
     else:
         agent_id = str(agent_obj.get("id") or "http-client")
 
     prov_items = tuple(
-        ProvenanceItem(source=item["source"], trust=item["trust"])
+        ProvenanceItem(
+            source=item["source"],
+            trust=item["trust"],
+            origin_type=str(item.get("origin_type", "unknown")),
+            content_digest=item.get("content_digest"),
+            verified=bool(item.get("verified", False)),
+            issuer=item.get("issuer"),
+            parent_ids=tuple(str(p) for p in item.get("parent_ids", ())),
+            transformation=item.get("transformation"),
+            item_id=item.get("item_id"),
+            provenance_version=str(item.get("provenance_version", "1")),
+        )
         for item in raw.get("provenance", [])
     )
     raw_decl = intent_obj.get("declared_by", "agent") if isinstance(intent_obj, dict) else "agent"

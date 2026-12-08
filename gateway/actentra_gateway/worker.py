@@ -37,6 +37,7 @@ from actentra_core.ipc import (
     validate_and_decode_worker_request,
     write_framed_message,
 )
+from actentra_core.provenance import compute_provenance_digest
 from actentra_core.verdict import Decision, Verdict
 from actentra_executors.fs import ExecutorError, LocalFSExecutor
 from actentra_executors.http import ScopedHTTPExecutor
@@ -50,7 +51,18 @@ def _reconstruct_envelope(raw: dict[str, Any]) -> ActionEnvelope:
     prov_raw = raw.get("provenance") or []
 
     prov_tuple = tuple(
-        ProvenanceItem(source=str(p["source"]), trust=p["trust"])
+        ProvenanceItem(
+            source=str(p["source"]),
+            trust=p["trust"],
+            origin_type=str(p.get("origin_type", "unknown")),
+            content_digest=p.get("content_digest"),
+            verified=bool(p.get("verified", False)),
+            issuer=p.get("issuer"),
+            parent_ids=tuple(str(pid) for pid in p.get("parent_ids", ())),
+            transformation=p.get("transformation"),
+            item_id=p.get("item_id"),
+            provenance_version=str(p.get("provenance_version", "1")),
+        )
         for p in prov_raw
         if isinstance(p, dict) and "source" in p and "trust" in p
     )
@@ -154,12 +166,30 @@ class WorkerRuntime:
         ):
             raise IPCAuthError("Worker rejected request: canonical_hash integrity mismatch")
 
+        sec_ctx = req.security_context
         recomputed_ctx_hash = compute_approval_context_hash(
             envelope=envelope,
             policy_version=decision.policy_version,
+            authenticated_principal_id=sec_ctx.get("authenticated_principal_id"),
+            effective_principal_id=sec_ctx.get("effective_principal_id"),
+            initiating_principal_id=sec_ctx.get("initiating_principal_id"),
+            delegating_principal_id=sec_ctx.get("delegating_principal_id"),
+            delegation_grant_id=sec_ctx.get("delegation_grant_id"),
         )
         if recomputed_ctx_hash != req.approval_context_hash:
             raise IPCAuthError("Worker rejected request: approval_context_hash mismatch")
+
+        if sec_ctx:
+            if (
+                "max_taint" in sec_ctx
+                and sec_ctx["max_taint"] != envelope.max_taint
+            ):
+                raise IPCAuthError("Worker rejected request: max_taint mismatch")
+            if (
+                "provenance_digest" in sec_ctx
+                and sec_ctx["provenance_digest"] != compute_provenance_digest(envelope.provenance)
+            ):
+                raise IPCAuthError("Worker rejected request: provenance_digest mismatch")
 
         if not decision.verdict.permits_execution:
             raise IPCAuthError("Worker rejected request: decision does not permit execution")

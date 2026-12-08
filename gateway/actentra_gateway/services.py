@@ -187,6 +187,8 @@ class AppServices:
         """Validate caller_context does not assert forged, mismatched, or revoked delegation."""
         if caller_context is None:
             return
+        if caller_context.authenticated:
+            caller_context.validate_lifecycle(allow_local_dev=True)
         if caller_context.delegated_by is not None and not caller_context.is_trusted_operator:
             reg = self.delegation_registry
             auth_id = (
@@ -667,10 +669,30 @@ class AppServices:
 
         # Handle ASK
         if decision.verdict == Verdict.ASK:
+            ctx_hash = compute_approval_context_hash(
+                envelope=envelope,
+                policy_version=decision.policy_version,
+                authenticated_principal_id=(
+                    caller_context.authenticated_identity if caller_context else None
+                ),
+                effective_principal_id=(
+                    caller_context.effective_principal_id if caller_context else None
+                ),
+                initiating_principal_id=(
+                    caller_context.original_initiating_principal_id if caller_context else None
+                ),
+                delegating_principal_id=(
+                    caller_context.delegated_by if caller_context else None
+                ),
+                delegation_grant_id=(
+                    caller_context.delegation_grant_id if caller_context else None
+                ),
+            )
             self.boundary.receipt_store.add_pending_approval(
                 envelope=envelope,
                 decision=decision,
                 ttl_seconds=self.approval_ttl_seconds,
+                approval_context_hash=ctx_hash,
             )
             resp["pending_status"] = "pending"
             resp["expires_in_seconds"] = self.approval_ttl_seconds
@@ -1713,6 +1735,21 @@ class AppServices:
             expected_ctx_hash = compute_approval_context_hash(
                 envelope=envelope,
                 policy_version=self.boundary.engine.policy.policy_version,
+                authenticated_principal_id=(
+                    caller_context.authenticated_identity if caller_context else None
+                ),
+                effective_principal_id=(
+                    caller_context.effective_principal_id if caller_context else None
+                ),
+                initiating_principal_id=(
+                    caller_context.original_initiating_principal_id if caller_context else None
+                ),
+                delegating_principal_id=(
+                    caller_context.delegated_by if caller_context else None
+                ),
+                delegation_grant_id=(
+                    caller_context.delegation_grant_id if caller_context else None
+                ),
             )
             if expected_ctx_hash != p.approval_context_hash:
                 return {

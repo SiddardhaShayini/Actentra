@@ -81,6 +81,7 @@ class WorkerExecutionRequest:
     expires_at: float
     nonce: str
     scoped_secrets: dict[str, str] = field(default_factory=dict)
+    security_context: dict[str, Any] = field(default_factory=dict)
     protocol_version: str = IPC_PROTOCOL_VERSION
     mac: str = ""
 
@@ -99,6 +100,7 @@ class WorkerExecutionRequest:
             "decision": self.decision,
             "allowed_tools": list(self.allowed_tools),
             "scoped_secrets": dict(self.scoped_secrets),
+            "security_context": dict(self.security_context),
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
             "nonce": self.nonce,
@@ -217,6 +219,7 @@ def validate_and_decode_worker_request(
     dec = raw.get("decision")
     allowed = raw.get("allowed_tools")
     secrets_map = raw.get("scoped_secrets", {})
+    sec_ctx = raw.get("security_context", {})
     if not isinstance(env, dict) or not isinstance(dec, dict):
         raise IPCValidationError("envelope and decision must be objects")
     if not isinstance(allowed, list) or not all(isinstance(t, str) for t in allowed):
@@ -225,6 +228,8 @@ def validate_and_decode_worker_request(
         isinstance(k, str) and isinstance(v, str) for k, v in secrets_map.items()
     ):
         raise IPCValidationError("scoped_secrets must be a string-to-string mapping")
+    if not isinstance(sec_ctx, dict):
+        raise IPCValidationError("security_context must be an object")
 
     return WorkerExecutionRequest(
         protocol_version=IPC_PROTOCOL_VERSION,
@@ -240,6 +245,7 @@ def validate_and_decode_worker_request(
         decision=dec,
         allowed_tools=tuple(allowed),
         scoped_secrets=dict(secrets_map),
+        security_context=dict(sec_ctx),
         issued_at=float(issued_at),
         expires_at=float(expires_at),
         nonce=nonce,

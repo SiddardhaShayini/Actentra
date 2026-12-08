@@ -13,8 +13,10 @@ Provides a strict separation between:
 from __future__ import annotations
 
 import base64
+import fnmatch
 import hashlib
 import hmac
+import json
 import threading
 import time
 import uuid
@@ -36,7 +38,12 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from cryptography.x509.oid import NameOID
 
-from actentra_core.canonicalize import canonicalize_json, canonicalize_unicode
+from actentra_core.canonicalize import (
+    CanonicalizationError,
+    canonicalize_json,
+    canonicalize_unicode,
+    match_resource_pattern,
+)
 
 
 class PrincipalType(StrEnum):
@@ -48,7 +55,171 @@ class PrincipalType(StrEnum):
     UNAUTHENTICATED_CALLER = "unauthenticated_caller"
     DELEGATED_AGENT = "delegated_agent"
     HUMAN_APPROVER = "human_approver"
+    HUMAN_OPERATOR = "human_operator"
+    SERVICE = "service"
+    APPLICATION = "application"
+    BROKER = "broker"
+    WORKER = "worker"
     EXECUTOR = "executor"
+
+
+class AuthAssuranceLevel(StrEnum):
+    """Assurance tier of the authentication mechanism establishing identity."""
+
+    UNAUTHENTICATED = "unauthenticated"
+    LOCAL_DEV_EPHEMERAL = "local_dev_ephemeral"
+    BEARER_STATIC = "bearer_static"
+    SIGNED_TOKEN = "signed_token"  # noqa: S105
+    MTLS_CERTIFICATE = "mtls_certificate"
+    OS_IPC_PEER = "os_ipc_peer"
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialMetadata:
+    """Bounded, non-secret metadata describing how a principal was authenticated."""
+
+    auth_method: str
+    issuer: str
+    credential_id: str | None = None
+    issued_at: float | None = None
+    expires_at: float | None = None
+    assurance_level: AuthAssuranceLevel = AuthAssuranceLevel.UNAUTHENTICATED
+    session_id: str | None = None
+    is_local_dev: bool = False
+
+    def is_valid(
+        self,
+        *,
+        at_time: float | None = None,
+        expected_issuer: str | None = None,
+    ) -> bool:
+        """Return True if credential is within validity bounds and matches expected_issuer."""
+        now = at_time if at_time is not None else time.time()
+        if self.expires_at is not None and now >= self.expires_at:
+            return False
+        if self.issued_at is not None and self.issued_at > (now + 60.0):
+            return False
+        if expected_issuer is not None:
+            clean_exp = canonicalize_unicode(expected_issuer).strip().lower()
+            clean_iss = canonicalize_unicode(self.issuer).strip().lower()
+            if clean_iss != clean_exp:
+                return False
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "auth_method": self.auth_method,
+            "issuer": self.issuer,
+            "credential_id": self.credential_id,
+            "issued_at": self.issued_at,
+            "expires_at": self.expires_at,
+            "assurance_level": self.assurance_level.value,
+            "session_id": self.session_id,
+            "is_local_dev": self.is_local_dev,
+        }
+
+
+class CredentialRevocationRegistry:
+    """Thread-safe registry tracking revoked credentials, principals, and sessions."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._revoked_credentials: dict[str, dict[str, Any]] = {}
+        self._revoked_principals: dict[str, dict[str, Any]] = {}
+        self._revoked_sessions: dict[str, dict[str, Any]] = {}
+
+    def revoke_credential(
+        self,
+        credential_id: str,
+        *,
+        reason: str = "manual_revocation",
+        revoked_by: str | None = None,
+    ) -> None:
+        clean = canonicalize_unicode(credential_id).strip()
+        if not clean:
+            raise IdentitySecurityError("credential_id cannot be empty")
+        with self._lock:
+            self._revoked_credentials[clean] = {
+                "revoked_at": time.time(),
+                "reason": reason,
+                "revoked_by": revoked_by,
+            }
+
+    def revoke_principal(
+        self,
+        principal_id: str,
+        *,
+        reason: str = "principal_disabled",
+        revoked_by: str | None = None,
+    ) -> None:
+        clean = canonicalize_unicode(principal_id).strip().lower()
+        if not clean:
+            raise IdentitySecurityError("principal_id cannot be empty")
+        with self._lock:
+            self._revoked_principals[clean] = {
+                "revoked_at": time.time(),
+                "reason": reason,
+                "revoked_by": revoked_by,
+            }
+
+    def revoke_session(
+        self,
+        session_id: str,
+        *,
+        reason: str = "session_terminated",
+        revoked_by: str | None = None,
+    ) -> None:
+        clean = canonicalize_unicode(session_id).strip()
+        if not clean:
+            raise IdentitySecurityError("session_id cannot be empty")
+        with self._lock:
+            self._revoked_sessions[clean] = {
+                "revoked_at": time.time(),
+                "reason": reason,
+                "revoked_by": revoked_by,
+            }
+
+    def is_revoked(
+        self,
+        *,
+        credential_id: str | None = None,
+        principal_id: str | None = None,
+        session_id: str | None = None,
+    ) -> bool:
+        with self._lock:
+            if credential_id and credential_id.strip() in self._revoked_credentials:
+                return True
+            if principal_id and principal_id.strip().lower() in self._revoked_principals:
+                return True
+            if session_id and session_id.strip() in self._revoked_sessions:
+                return True
+        return False
+
+    def is_caller_revoked(self, ctx: CallerContext) -> bool:
+        cred_id = ctx.credential.credential_id if ctx.credential else None
+        sess_id = ctx.session_id or (ctx.credential.session_id if ctx.credential else None)
+        return self.is_revoked(
+            credential_id=cred_id,
+            principal_id=ctx.authenticated_identity,
+            session_id=sess_id,
+        )
+
+    def clear(self) -> None:
+        with self._lock:
+            self._revoked_credentials.clear()
+            self._revoked_principals.clear()
+            self._revoked_sessions.clear()
+
+
+_DEFAULT_REVOCATION_REGISTRY = CredentialRevocationRegistry()
+
+
+def get_default_revocation_registry() -> CredentialRevocationRegistry:
+    return _DEFAULT_REVOCATION_REGISTRY
+
+
+def reset_default_revocation_registry() -> None:
+    _DEFAULT_REVOCATION_REGISTRY.clear()
 
 
 _RESERVED_SYSTEM_IDENTIFIERS = frozenset(
@@ -120,6 +291,19 @@ class DelegationGrant:
     revoked_at: float | None = None
     revoked_by: str | None = None
     revocation_reason: str | None = None
+    allowed_tools: tuple[str, ...] = ("*",)
+    allowed_verbs: tuple[str, ...] = ("*",)
+    allowed_resources: tuple[str, ...] = ("*",)
+    allow_subdelegation: bool | None = None
+    original_principal_id: str | None = None
+    policy_constraints: dict[str, Any] | None = None
+
+    @property
+    def can_subdelegate(self) -> bool:
+        """Whether this grant explicitly permits creating child delegations."""
+        if self.allow_subdelegation is not None:
+            return self.allow_subdelegation and self.depth < self.max_depth
+        return self.depth < self.max_depth
 
     def is_valid(
         self,
@@ -162,9 +346,56 @@ class DelegationGrant:
             return True
         return clean in (a.lower() for a in self.allowed_agents)
 
+    def is_tool_allowed(self, tool: str) -> bool:
+        """Check whether grant permits the specified tool."""
+        clean = canonicalize_unicode(tool).strip().lower()
+        if not clean:
+            return False
+        return any(fnmatch.fnmatchcase(clean, pat.strip().lower()) for pat in self.allowed_tools)
+
+    def is_verb_allowed(self, verb: str) -> bool:
+        """Check whether grant permits the specified action verb."""
+        clean = canonicalize_unicode(verb).strip().lower()
+        if not clean:
+            return False
+        return "*" in self.allowed_verbs or clean in (v.strip().lower() for v in self.allowed_verbs)
+
+    def is_resource_allowed(self, resource: str) -> bool:
+        """Check whether grant permits the specified resource or narrower resource pattern."""
+        clean_res = canonicalize_unicode(resource).strip()
+        for pat in self.allowed_resources:
+            clean_pat = canonicalize_unicode(pat).strip()
+            if clean_pat == "*":
+                return True
+            if clean_pat == clean_res:
+                return True
+            # When validating a child resource pattern (e.g. during sub-delegation),
+            # strip trailing wildcard segments to test prefix containment against parent.
+            probe = clean_res
+            if probe.endswith("/**"):
+                probe = probe[:-3] or "/"
+            elif probe.endswith("/*"):
+                probe = probe[:-2] or "/"
+            if "*" in probe or "?" in probe:
+                continue
+            try:
+                if match_resource_pattern(clean_pat, probe):
+                    return True
+            except CanonicalizationError:
+                continue
+        return False
+
+    def is_action_allowed(self, *, tool: str, verb: str, resource: str) -> bool:
+        """Check whether tool, verb, and resource are all permitted by this grant."""
+        return (
+            self.is_tool_allowed(tool)
+            and self.is_verb_allowed(verb)
+            and self.is_resource_allowed(resource)
+        )
+
     def payload_bytes(self) -> bytes:
         """Deterministic canonical bytes representation for Ed25519 signature verification."""
-        data = {
+        data: dict[str, Any] = {
             "grant_id": self.grant_id,
             "delegator_id": self.delegator_id,
             "delegatee_id": self.delegatee_id,
@@ -180,6 +411,21 @@ class DelegationGrant:
             "max_depth": self.max_depth,
             "nonce": self.nonce,
         }
+        if (
+            self.version >= 2
+            or self.allowed_tools != ("*",)
+            or self.allowed_verbs != ("*",)
+            or self.allowed_resources != ("*",)
+            or self.allow_subdelegation is not None
+            or self.original_principal_id is not None
+            or self.policy_constraints is not None
+        ):
+            data["allowed_tools"] = sorted(list(self.allowed_tools))
+            data["allowed_verbs"] = sorted(list(self.allowed_verbs))
+            data["allowed_resources"] = sorted(list(self.allowed_resources))
+            data["allow_subdelegation"] = self.allow_subdelegation
+            data["original_principal_id"] = self.original_principal_id
+            data["policy_constraints"] = self.policy_constraints
         return canonicalize_json(data).encode("utf-8")
 
     def verify_signature(self, pubkey_pem: bytes) -> tuple[bool, str]:
@@ -220,6 +466,12 @@ class DelegationGrant:
             "revoked_at": self.revoked_at,
             "revoked_by": self.revoked_by,
             "revocation_reason": self.revocation_reason,
+            "allowed_tools": list(self.allowed_tools),
+            "allowed_verbs": list(self.allowed_verbs),
+            "allowed_resources": list(self.allowed_resources),
+            "allow_subdelegation": self.allow_subdelegation,
+            "original_principal_id": self.original_principal_id,
+            "policy_constraints": self.policy_constraints,
         }
 
     @classmethod
@@ -232,6 +484,26 @@ class DelegationGrant:
         scopes_tuple = (
             tuple(str(s) for s in raw_scopes) if isinstance(raw_scopes, (list, tuple)) else ()
         )
+        raw_tools = data.get("allowed_tools")
+        tools_tuple = (
+            tuple(str(t) for t in raw_tools)
+            if isinstance(raw_tools, (list, tuple))
+            else ("*",)
+        )
+        raw_verbs = data.get("allowed_verbs")
+        verbs_tuple = (
+            tuple(str(v) for v in raw_verbs)
+            if isinstance(raw_verbs, (list, tuple))
+            else ("*",)
+        )
+        raw_resources = data.get("allowed_resources")
+        resources_tuple = (
+            tuple(str(r) for r in raw_resources)
+            if isinstance(raw_resources, (list, tuple))
+            else ("*",)
+        )
+        raw_sub = data.get("allow_subdelegation")
+        raw_constraints = data.get("policy_constraints")
         return cls(
             grant_id=str(data["grant_id"]),
             delegator_id=str(data["delegator_id"]),
@@ -255,6 +527,16 @@ class DelegationGrant:
             revoked_by=str(data["revoked_by"]) if data.get("revoked_by") is not None else None,
             revocation_reason=str(data["revocation_reason"])
             if data.get("revocation_reason") is not None
+            else None,
+            allowed_tools=tools_tuple,
+            allowed_verbs=verbs_tuple,
+            allowed_resources=resources_tuple,
+            allow_subdelegation=bool(raw_sub) if raw_sub is not None else None,
+            original_principal_id=str(data["original_principal_id"])
+            if data.get("original_principal_id") is not None
+            else None,
+            policy_constraints=dict(raw_constraints)
+            if isinstance(raw_constraints, dict)
             else None,
         )
 
@@ -280,6 +562,11 @@ class DelegationRegistry:
         nonce: str | None = None,
         signature: str | None = None,
         issuer: str | None = None,
+        allowed_tools: tuple[str, ...] | list[str] = ("*",),
+        allowed_verbs: tuple[str, ...] | list[str] = ("*",),
+        allowed_resources: tuple[str, ...] | list[str] = ("*",),
+        allow_subdelegation: bool | None = None,
+        policy_constraints: dict[str, Any] | None = None,
     ) -> DelegationGrant:
         """Register a new delegation grant from an authenticated delegator."""
         if not delegator.authenticated:
@@ -292,6 +579,9 @@ class DelegationRegistry:
             raise IdentitySecurityError(
                 f"Cannot delegate to reserved system identifier '{delegatee_id}'"
             )
+        clean_delegator_id = canonicalize_unicode(delegator.principal_id).strip().lower()
+        if clean_delegatee == clean_delegator_id:
+            raise IdentitySecurityError("Self-delegation is not permitted")
 
         # Scopes attenuation check: Child cannot receive scopes delegator does not possess
         scopes_tuple = tuple(scopes)
@@ -314,7 +604,12 @@ class DelegationRegistry:
         now = time.time()
         expires_at = (now + ttl_seconds) if ttl_seconds is not None and ttl_seconds > 0 else None
 
-        # Nested delegation tracking and depth limits
+        tools_tuple = tuple(allowed_tools)
+        verbs_tuple = tuple(allowed_verbs)
+        resources_tuple = tuple(allowed_resources)
+        original_pid = delegator.original_initiating_principal_id
+
+        # Nested delegation tracking, attenuation, subdelegation, and cycle limits
         depth = 1
         parent_grant_id = None
         if delegator.delegation_grant_id is not None or delegator.delegated_by is not None:
@@ -329,14 +624,32 @@ class DelegationRegistry:
             )
             if parent_grant is None or not parent_grant.is_valid(at_time=now):
                 raise IdentitySecurityError("Parent delegation grant is invalid or revoked")
+            if parent_grant.allow_subdelegation is False:
+                raise IdentitySecurityError(
+                    f"Delegation grant '{parent_grant.grant_id}' does not allow sub-delegation"
+                )
             if parent_grant.depth >= parent_grant.max_depth:
                 raise IdentitySecurityError(
                     f"Delegation depth limit exceeded: depth {parent_grant.depth} "
                     f"reaches or exceeds max_depth {parent_grant.max_depth}"
                 )
+            # Cycle check: delegatee must not already appear as an ancestor in the chain
+            visited_ids: set[str] = set()
+            anc: DelegationGrant | None = parent_grant
+            while anc is not None:
+                if anc.grant_id in visited_ids:
+                    raise IdentitySecurityError("Delegation cycle detected in parent chain")
+                visited_ids.add(anc.grant_id)
+                if anc.delegator_id.lower() == clean_delegatee:
+                    raise IdentitySecurityError(
+                        f"Delegation cycle detected: '{clean_delegatee}' is already an ancestor"
+                    )
+                anc = self.get_grant(anc.parent_grant_id) if anc.parent_grant_id else None
+
             depth = parent_grant.depth + 1
             max_depth = min(max_depth, parent_grant.max_depth)
             parent_grant_id = parent_grant.grant_id
+            original_pid = parent_grant.original_principal_id or parent_grant.delegator_id
             if parent_grant.expires_at is not None:
                 expires_at = (
                     min(expires_at, parent_grant.expires_at)
@@ -355,6 +668,24 @@ class DelegationRegistry:
                         f"Delegation agent violation: child '{clean_delegatee}' has "
                         f"allowed agent '{a}' which exceeds parent grant '{parent_grant.grant_id}'"
                     )
+            if "*" not in parent_grant.allowed_tools:
+                for t in tools_tuple:
+                    if t == "*" or not parent_grant.is_tool_allowed(t):
+                        raise IdentitySecurityError(
+                            f"Delegation tool violation: tool '{t}' exceeds parent grant"
+                        )
+            if "*" not in parent_grant.allowed_verbs:
+                for v in verbs_tuple:
+                    if v == "*" or not parent_grant.is_verb_allowed(v):
+                        raise IdentitySecurityError(
+                            f"Delegation verb violation: verb '{v}' exceeds parent grant"
+                        )
+            if "*" not in parent_grant.allowed_resources:
+                for r in resources_tuple:
+                    if r == "*" or not parent_grant.is_resource_allowed(r):
+                        raise IdentitySecurityError(
+                            f"Delegation resource violation: resource '{r}' exceeds parent grant"
+                        )
 
         gid = grant_id or f"grant-{uuid.uuid4().hex[:12]}"
         grant_nonce = nonce or uuid.uuid4().hex
@@ -377,6 +708,12 @@ class DelegationRegistry:
             max_depth=max_depth,
             nonce=grant_nonce,
             signature=signature,
+            allowed_tools=tools_tuple,
+            allowed_verbs=verbs_tuple,
+            allowed_resources=resources_tuple,
+            allow_subdelegation=allow_subdelegation,
+            original_principal_id=original_pid,
+            policy_constraints=dict(policy_constraints) if policy_constraints else None,
         )
 
         with self._lock:
@@ -396,8 +733,12 @@ class DelegationRegistry:
         authenticated_delegator_id: str | None = None,
         required_scopes: tuple[str, ...] | list[str] | None = None,
         required_agent: str | None = None,
+        required_tool: str | None = None,
+        required_verb: str | None = None,
+        required_resource: str | None = None,
         audience: str | None = None,
         at_time: float | None = None,
+        _visited_grants: set[str] | None = None,
     ) -> DelegationGrant:
         """Validate that a grant strictly binds to the authenticated principals and is active.
 
@@ -417,6 +758,13 @@ class DelegationRegistry:
                 resolved_grant = g
             else:
                 resolved_grant = grant
+
+        visited = set(_visited_grants) if _visited_grants is not None else set()
+        if resolved_grant.grant_id in visited:
+            raise IdentitySecurityError(
+                f"Delegation cycle detected at grant '{resolved_grant.grant_id}'"
+            )
+        visited.add(resolved_grant.grant_id)
 
         # 1. Check revocation
         if resolved_grant.revoked:
@@ -483,8 +831,30 @@ class DelegationRegistry:
                 f"does not allow agent '{required_agent}'"
             )
 
+        # 7b. Check required tool / verb / resource if specified
+        if required_tool and not resolved_grant.is_tool_allowed(required_tool):
+            raise IdentitySecurityError(
+                f"Delegation tool violation: grant '{resolved_grant.grant_id}' "
+                f"does not allow tool '{required_tool}'"
+            )
+        if required_verb and not resolved_grant.is_verb_allowed(required_verb):
+            raise IdentitySecurityError(
+                f"Delegation verb violation: grant '{resolved_grant.grant_id}' "
+                f"does not allow verb '{required_verb}'"
+            )
+        if required_resource and not resolved_grant.is_resource_allowed(required_resource):
+            raise IdentitySecurityError(
+                f"Delegation resource violation: grant '{resolved_grant.grant_id}' "
+                f"does not allow resource '{required_resource}'"
+            )
+
         # 8. Recursive parent chain validation for nested delegations
         if resolved_grant.parent_grant_id:
+            if resolved_grant.parent_grant_id in visited:
+                raise IdentitySecurityError(
+                    f"Delegation cycle detected: '{resolved_grant.parent_grant_id}' "
+                    "already visited"
+                )
             with self._lock:
                 parent = self._grants.get(resolved_grant.parent_grant_id)
             if parent is None or not parent.is_valid(at_time=now):
@@ -497,11 +867,17 @@ class DelegationRegistry:
                     f"Delegation chain broken: parent grant '{resolved_grant.parent_grant_id}' "
                     f"has been revoked"
                 )
+            if parent.allow_subdelegation is False:
+                raise IdentitySecurityError(
+                    f"Delegation chain invalid: parent grant '{parent.grant_id}' "
+                    "prohibits sub-delegation"
+                )
             # Recursively validate parent grant binding up the chain
             self.validate_grant_binding(
                 parent,
                 authenticated_delegatee_id=parent.delegatee_id,
                 at_time=now,
+                _visited_grants=visited,
             )
 
         return resolved_grant
@@ -572,14 +948,22 @@ class DelegationRegistry:
             self._cascade_revocation_under_lock(grant_id, revoker_id=revoker.principal_id, now=now)
             return True
 
-    def _cascade_revocation_under_lock(self, parent_id: str, revoker_id: str, now: float) -> None:
+    def _cascade_revocation_under_lock(
+        self,
+        parent_id: str,
+        revoker_id: str,
+        now: float,
+        _visited: set[str] | None = None,
+    ) -> None:
         """Revoke all descendants of parent_id under existing lock."""
+        visited = _visited if _visited is not None else {parent_id}
         to_revoke: list[str] = [
             gid
             for gid, g in self._grants.items()
-            if g.parent_grant_id == parent_id and not g.revoked
+            if g.parent_grant_id == parent_id and not g.revoked and gid not in visited
         ]
         for child_id in to_revoke:
+            visited.add(child_id)
             child = self._grants[child_id]
             self._grants[child_id] = DelegationGrant(
                 grant_id=child.grant_id,
@@ -601,9 +985,17 @@ class DelegationRegistry:
                 revoked_at=now,
                 revoked_by=revoker_id,
                 revocation_reason=f"Cascading revocation from parent grant '{parent_id}'",
+                allowed_tools=child.allowed_tools,
+                allowed_verbs=child.allowed_verbs,
+                allowed_resources=child.allowed_resources,
+                allow_subdelegation=child.allow_subdelegation,
+                original_principal_id=child.original_principal_id,
+                policy_constraints=child.policy_constraints,
             )
             # Recurse down descendants
-            self._cascade_revocation_under_lock(child_id, revoker_id=revoker_id, now=now)
+            self._cascade_revocation_under_lock(
+                child_id, revoker_id=revoker_id, now=now, _visited=visited
+            )
 
     def get_grant(self, grant_id: str) -> DelegationGrant | None:
         with self._lock:
@@ -677,6 +1069,11 @@ def issue_signed_delegation_grant(
     max_depth: int = 1,
     parent_grant: DelegationGrant | None = None,
     grant_id: str | None = None,
+    allowed_tools: tuple[str, ...] | list[str] = ("*",),
+    allowed_verbs: tuple[str, ...] | list[str] = ("*",),
+    allowed_resources: tuple[str, ...] | list[str] = ("*",),
+    allow_subdelegation: bool | None = None,
+    policy_constraints: dict[str, Any] | None = None,
 ) -> DelegationGrant:
     """Issue and cryptographically sign an Ed25519 capability delegation grant."""
     if not delegator.authenticated:
@@ -689,6 +1086,10 @@ def issue_signed_delegation_grant(
         raise IdentitySecurityError(
             f"Cannot delegate to reserved system identifier '{delegatee_id}'"
         )
+    if clean_delegatee == canonicalize_unicode(delegator.principal_id).strip().lower():
+        raise IdentitySecurityError("Self-delegation is not permitted")
+    if ttl_seconds <= 0:
+        raise IdentitySecurityError("Delegation ttl_seconds must be positive")
 
     # Scopes attenuation check: Child cannot receive scopes delegator lacks
     scopes_tuple = tuple(scopes)
@@ -712,11 +1113,24 @@ def issue_signed_delegation_grant(
     now = time.time()
     expires_at = (now + ttl_seconds) if ttl_seconds > 0 else None
 
+    tools_tuple = tuple(allowed_tools)
+    verbs_tuple = tuple(allowed_verbs)
+    resources_tuple = tuple(allowed_resources)
+    original_pid = delegator.original_initiating_principal_id
+
     depth = 0
     parent_gid = None
     if parent_grant is not None:
         if not parent_grant.is_valid(at_time=now):
             raise IdentitySecurityError("Parent delegation grant is invalid or revoked")
+        if parent_grant.allow_subdelegation is False:
+            raise IdentitySecurityError(
+                f"Delegation grant '{parent_grant.grant_id}' does not allow sub-delegation"
+            )
+        if parent_grant.delegator_id.lower() == clean_delegatee:
+            raise IdentitySecurityError(
+                f"Delegation cycle detected: '{clean_delegatee}' is already delegator"
+            )
         if parent_grant.depth + 1 > parent_grant.max_depth:
             raise IdentitySecurityError(
                 f"Delegation depth limit exceeded: "
@@ -725,6 +1139,7 @@ def issue_signed_delegation_grant(
         depth = parent_grant.depth + 1
         max_depth = min(max_depth, parent_grant.max_depth)
         parent_gid = parent_grant.grant_id
+        original_pid = parent_grant.original_principal_id or parent_grant.delegator_id
         if parent_grant.expires_at is not None:
             expires_at = (
                 min(expires_at, parent_grant.expires_at)
@@ -741,6 +1156,24 @@ def issue_signed_delegation_grant(
                 raise IdentitySecurityError(
                     f"Delegation agent violation: agent '{a}' exceeds parent grant"
                 )
+        if "*" not in parent_grant.allowed_tools:
+            for t in tools_tuple:
+                if t == "*" or not parent_grant.is_tool_allowed(t):
+                    raise IdentitySecurityError(
+                        f"Delegation tool violation: tool '{t}' exceeds parent grant"
+                    )
+        if "*" not in parent_grant.allowed_verbs:
+            for v in verbs_tuple:
+                if v == "*" or not parent_grant.is_verb_allowed(v):
+                    raise IdentitySecurityError(
+                        f"Delegation verb violation: verb '{v}' exceeds parent grant"
+                    )
+        if "*" not in parent_grant.allowed_resources:
+            for r in resources_tuple:
+                if r == "*" or not parent_grant.is_resource_allowed(r):
+                    raise IdentitySecurityError(
+                        f"Delegation resource violation: resource '{r}' exceeds parent grant"
+                    )
 
     unsigned = DelegationGrant(
         grant_id=gid,
@@ -753,12 +1186,26 @@ def issue_signed_delegation_grant(
         expires_at=expires_at,
         issued_at=now,
         issuer=canonicalize_unicode(delegator.principal_id).strip(),
-        version=1,
+        version=2
+        if (
+            tools_tuple != ("*",)
+            or verbs_tuple != ("*",)
+            or resources_tuple != ("*",)
+            or allow_subdelegation is not None
+            or policy_constraints is not None
+        )
+        else 1,
         audience=canonicalize_unicode(audience).strip() if audience else None,
         depth=depth,
         max_depth=max_depth,
         nonce=uuid.uuid4().hex,
         signature=None,
+        allowed_tools=tools_tuple,
+        allowed_verbs=verbs_tuple,
+        allowed_resources=resources_tuple,
+        allow_subdelegation=allow_subdelegation,
+        original_principal_id=original_pid,
+        policy_constraints=dict(policy_constraints) if policy_constraints else None,
     )
 
     try:
@@ -789,6 +1236,12 @@ def issue_signed_delegation_grant(
         max_depth=unsigned.max_depth,
         nonce=unsigned.nonce,
         signature=sig_b64,
+        allowed_tools=unsigned.allowed_tools,
+        allowed_verbs=unsigned.allowed_verbs,
+        allowed_resources=unsigned.allowed_resources,
+        allow_subdelegation=unsigned.allow_subdelegation,
+        original_principal_id=unsigned.original_principal_id,
+        policy_constraints=unsigned.policy_constraints,
     )
 
 
@@ -869,6 +1322,9 @@ class CallerContext:
     authenticated_principal_id: str | None = None
     delegation_grant: DelegationGrant | None = None
     audience: str | None = None
+    credential: CredentialMetadata | None = None
+    initiating_principal_id: str | None = None
+    session_id: str | None = None
 
     @property
     def authenticated_identity(self) -> str:
@@ -881,10 +1337,30 @@ class CallerContext:
         return self.delegated_by
 
     @property
+    def original_initiating_principal_id(self) -> str:
+        """The root principal that initiated the current execution or delegation chain."""
+        if self.initiating_principal_id:
+            return self.initiating_principal_id
+        if self.delegation_grant is not None and self.delegation_grant.original_principal_id:
+            return self.delegation_grant.original_principal_id
+        if self.delegated_by:
+            return self.delegated_by
+        return self.authenticated_identity
+
+    def is_action_allowed_by_delegation(self, *, tool: str, verb: str, resource: str) -> bool:
+        """Check whether an attached delegation grant permits the requested action."""
+        if self.delegation_grant is None:
+            return True
+        return self.delegation_grant.is_action_allowed(tool=tool, verb=verb, resource=resource)
+
+    @property
     def effective_principal_id(self) -> str:
-        """The canonical verified execution principal under whose authority the action runs."""
-        if self.claimed_identity and self.is_agent_allowed(self.claimed_identity):
-            return self.claimed_identity
+        """The canonical verified execution principal under whose authority the action runs.
+
+        Never allows an unverified claimed_identity to override authenticated_identity.
+        """
+        if self.authenticated:
+            return self.authenticated_identity
         return self.principal_id
 
     @property
@@ -897,6 +1373,7 @@ class CallerContext:
         return self.principal_type in (
             PrincipalType.LOCAL_PROCESS,
             PrincipalType.AUTHENTICATED_OPERATOR,
+            PrincipalType.HUMAN_OPERATOR,
         )
 
     @property
@@ -1005,6 +1482,46 @@ class CallerContext:
             return self.allowed_agents[0]
         return self.principal_id or "default-agent"
 
+    def validate_lifecycle(
+        self,
+        *,
+        revocation_registry: CredentialRevocationRegistry | None = None,
+        at_time: float | None = None,
+        allow_local_dev: bool = True,
+        expected_issuer: str | None = None,
+        expected_session_id: str | None = None,
+    ) -> None:
+        """Verify caller authentication, credential validity, local-dev policy, and revocation."""
+        if not self.authenticated:
+            raise IdentitySecurityError(
+                f"Caller '{self.principal_id}' is not authenticated"
+            )
+        if self.credential is not None:
+            if not allow_local_dev and self.credential.is_local_dev:
+                raise IdentitySecurityError(
+                    f"Local development identity '{self.principal_id}' is not permitted "
+                    "in production authentication mode"
+                )
+            if not self.credential.is_valid(at_time=at_time, expected_issuer=expected_issuer):
+                raise IdentitySecurityError(
+                    f"Credential for '{self.principal_id}' is expired, future-dated, "
+                    "or issued by an untrusted issuer"
+                )
+        if (
+            expected_session_id is not None
+            and self.session_id is not None
+            and self.session_id != expected_session_id
+        ):
+            raise IdentitySecurityError(
+                f"Session mismatch: credential bound to '{self.session_id}', "
+                f"used in '{expected_session_id}'"
+            )
+        reg = revocation_registry or get_default_revocation_registry()
+        if reg.is_caller_revoked(self):
+            raise IdentitySecurityError(
+                f"Credential or principal '{self.authenticated_identity}' has been revoked"
+            )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "principal_type": self.principal_type.value,
@@ -1018,12 +1535,19 @@ class CallerContext:
             "claimed_identity": self.claimed_identity,
             "authenticated_principal_id": self.authenticated_principal_id,
             "effective_principal_id": self.effective_principal_id,
+            "initiating_principal_id": self.original_initiating_principal_id,
+            "session_id": self.session_id,
             "audience": self.audience,
+            "credential": self.credential.to_dict() if self.credential is not None else None,
         }
 
 
-def make_local_caller_context(principal_id: str = "local_operator") -> CallerContext:
-    """Create trusted caller context for in-process SDK execution."""
+def make_local_caller_context(
+    principal_id: str = "local_operator",
+    *,
+    session_id: str | None = None,
+) -> CallerContext:
+    """Create local-development caller context for in-process SDK execution."""
     return CallerContext(
         principal_type=PrincipalType.LOCAL_PROCESS,
         principal_id=principal_id,
@@ -1032,7 +1556,225 @@ def make_local_caller_context(principal_id: str = "local_operator") -> CallerCon
         scopes=("*",),
         allowed_agents=("*",),
         authenticated_principal_id=principal_id,
+        initiating_principal_id=principal_id,
+        session_id=session_id,
+        credential=CredentialMetadata(
+            auth_method="local_process",
+            issuer="local_boundary",
+            credential_id=f"local:{principal_id}",
+            issued_at=time.time(),
+            expires_at=None,
+            assurance_level=AuthAssuranceLevel.LOCAL_DEV_EPHEMERAL,
+            session_id=session_id,
+            is_local_dev=True,
+        ),
     )
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode(text + pad)
+
+
+def issue_signed_principal_token(
+    *,
+    principal_id: str,
+    principal_type: PrincipalType = PrincipalType.AUTHENTICATED_AGENT,
+    issuer: str,
+    scopes: tuple[str, ...] | list[str] = DEFAULT_AGENT_SCOPES,
+    allowed_agents: tuple[str, ...] | list[str] | None = None,
+    ttl_seconds: float = 3600.0,
+    audience: str | None = None,
+    session_id: str | None = None,
+    credential_id: str | None = None,
+    trust_domain: str = "signed_token",
+    delegated_by: str | None = None,
+    delegation_grant_id: str | None = None,
+    initiating_principal_id: str | None = None,
+    privkey_pem: bytes | None = None,
+    hmac_secret: bytes | None = None,
+) -> str:
+    """Issue a signed, bounded-validity principal token (Ed25519 or HMAC-SHA256)."""
+    clean_pid = canonicalize_unicode(principal_id).strip()
+    clean_issuer = canonicalize_unicode(issuer).strip()
+    if not clean_pid:
+        raise IdentitySecurityError("principal_id cannot be empty")
+    if clean_pid.lower() in _RESERVED_SYSTEM_IDENTIFIERS:
+        raise IdentitySecurityError(f"Cannot issue token for reserved identifier '{principal_id}'")
+    if not clean_issuer:
+        raise IdentitySecurityError("issuer cannot be empty")
+    if ttl_seconds <= 0:
+        raise IdentitySecurityError("ttl_seconds must be positive")
+    if (privkey_pem is None) == (hmac_secret is None):
+        raise IdentitySecurityError("Provide exactly one of privkey_pem or hmac_secret")
+
+    now = time.time()
+    cred_id = credential_id or f"cred-{uuid.uuid4().hex[:16]}"
+    agents = tuple(allowed_agents) if allowed_agents is not None else (clean_pid,)
+    alg = "EdDSA" if privkey_pem is not None else "HS256"
+    payload = {
+        "token_version": "1",
+        "alg": alg,
+        "credential_id": cred_id,
+        "principal_id": clean_pid,
+        "principal_type": principal_type.value,
+        "issuer": clean_issuer,
+        "audience": canonicalize_unicode(audience).strip() if audience else None,
+        "trust_domain": trust_domain,
+        "scopes": list(scopes),
+        "allowed_agents": list(agents),
+        "session_id": session_id,
+        "delegated_by": delegated_by,
+        "delegation_grant_id": delegation_grant_id,
+        "initiating_principal_id": initiating_principal_id or clean_pid,
+        "issued_at": now,
+        "expires_at": now + float(ttl_seconds),
+    }
+    payload_bytes = canonicalize_json(payload).encode("utf-8")
+    if privkey_pem is not None:
+        try:
+            key = load_pem_private_key(privkey_pem, password=None)
+        except Exception as exc:
+            raise IdentitySecurityError(f"Failed to load Ed25519 private key: {exc}") from exc
+        if not isinstance(key, Ed25519PrivateKey):
+            raise IdentitySecurityError("Private key must be Ed25519")
+        sig = key.sign(payload_bytes)
+    else:
+        assert hmac_secret is not None
+        if len(hmac_secret) < 16:
+            raise IdentitySecurityError("hmac_secret must be at least 16 bytes")
+        sig = hmac.new(hmac_secret, payload_bytes, hashlib.sha256).digest()
+    return f"act1.{_b64url_encode(payload_bytes)}.{_b64url_encode(sig)}"
+
+
+def verify_signed_principal_token(
+    token: str,
+    *,
+    pubkey_pem: bytes | None = None,
+    hmac_secret: bytes | None = None,
+    expected_issuer: str | None = None,
+    expected_audience: str | None = None,
+    expected_session_id: str | None = None,
+    revocation_registry: CredentialRevocationRegistry | None = None,
+    at_time: float | None = None,
+) -> CallerContext:
+    """Verify a signed principal token and return an authenticated CallerContext."""
+    parts = token.strip().split(".")
+    if len(parts) != 3 or parts[0] != "act1":
+        raise IdentitySecurityError("Malformed signed principal token")
+    try:
+        payload_bytes = _b64url_decode(parts[1])
+        sig_bytes = _b64url_decode(parts[2])
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise IdentitySecurityError(f"Malformed signed principal token payload: {exc}") from exc
+
+    if not isinstance(payload, dict) or payload.get("token_version") != "1":
+        raise IdentitySecurityError("Unsupported signed principal token version")
+
+    alg = payload.get("alg")
+    canonical_bytes = canonicalize_json(payload).encode("utf-8")
+    if alg == "EdDSA":
+        if pubkey_pem is None:
+            raise IdentitySecurityError("Ed25519 public key required for EdDSA token")
+        try:
+            pub = load_pem_public_key(pubkey_pem)
+        except Exception as exc:
+            raise IdentitySecurityError(f"Failed to load Ed25519 public key: {exc}") from exc
+        if not isinstance(pub, Ed25519PublicKey):
+            raise IdentitySecurityError("Public key must be Ed25519")
+        try:
+            pub.verify(sig_bytes, canonical_bytes)
+        except InvalidSignature as exc:
+            raise IdentitySecurityError("Principal token signature invalid") from exc
+    elif alg == "HS256":
+        if hmac_secret is None or len(hmac_secret) < 16:
+            raise IdentitySecurityError("HMAC secret required for HS256 token")
+        expected_sig = hmac.new(hmac_secret, canonical_bytes, hashlib.sha256).digest()
+        if not hmac.compare_digest(sig_bytes, expected_sig):
+            raise IdentitySecurityError("Principal token HMAC invalid")
+    else:
+        raise IdentitySecurityError(f"Unsupported token algorithm: {alg!r}")
+
+    principal_id = str(payload.get("principal_id", "")).strip()
+    if not principal_id or principal_id.lower() in _RESERVED_SYSTEM_IDENTIFIERS:
+        raise IdentitySecurityError("Invalid or reserved principal_id in token")
+
+    issuer = str(payload.get("issuer", "")).strip()
+    if not issuer:
+        raise IdentitySecurityError("Missing issuer in principal token")
+    if expected_issuer is not None and issuer.lower() != expected_issuer.strip().lower():
+        raise IdentitySecurityError(
+            f"Untrusted token issuer: expected '{expected_issuer}', got '{issuer}'"
+        )
+
+    tok_aud = payload.get("audience")
+    if expected_audience is not None and (
+        not isinstance(tok_aud, str)
+        or tok_aud.strip().lower() != expected_audience.strip().lower()
+    ):
+        raise IdentitySecurityError(
+            f"Token audience mismatch: expected '{expected_audience}', got '{tok_aud}'"
+        )
+
+    issued_at = payload.get("issued_at")
+    expires_at = payload.get("expires_at")
+    if not isinstance(issued_at, (int, float)) or not isinstance(expires_at, (int, float)):
+        raise IdentitySecurityError("Principal token requires numeric issued_at and expires_at")
+
+    cred_id = str(payload.get("credential_id", "")).strip()
+    if not cred_id:
+        raise IdentitySecurityError("Principal token requires credential_id")
+
+    try:
+        p_type = PrincipalType(str(payload.get("principal_type")))
+    except ValueError as exc:
+        raise IdentitySecurityError(f"Invalid principal_type in token: {exc}") from exc
+
+    sess_id = str(payload["session_id"]) if payload.get("session_id") is not None else None
+    cred = CredentialMetadata(
+        auth_method="signed_ed25519" if alg == "EdDSA" else "signed_hmac",
+        issuer=issuer,
+        credential_id=cred_id,
+        issued_at=float(issued_at),
+        expires_at=float(expires_at),
+        assurance_level=AuthAssuranceLevel.SIGNED_TOKEN,
+        session_id=sess_id,
+        is_local_dev=False,
+    )
+    ctx = CallerContext(
+        principal_type=p_type,
+        principal_id=principal_id,
+        authenticated=True,
+        trust_domain=str(payload.get("trust_domain", "signed_token")),
+        scopes=tuple(str(s) for s in payload.get("scopes", ())),
+        allowed_agents=tuple(str(a) for a in payload.get("allowed_agents", (principal_id,))),
+        delegated_by=str(payload["delegated_by"]) if payload.get("delegated_by") else None,
+        delegation_grant_id=(
+            str(payload["delegation_grant_id"]) if payload.get("delegation_grant_id") else None
+        ),
+        authenticated_principal_id=principal_id,
+        audience=str(tok_aud) if tok_aud is not None else None,
+        credential=cred,
+        initiating_principal_id=(
+            str(payload["initiating_principal_id"])
+            if payload.get("initiating_principal_id")
+            else principal_id
+        ),
+        session_id=sess_id,
+    )
+    ctx.validate_lifecycle(
+        revocation_registry=revocation_registry,
+        at_time=at_time,
+        allow_local_dev=False,
+        expected_issuer=expected_issuer,
+        expected_session_id=expected_session_id,
+    )
+    return ctx
 
 
 def _find_parent_in_principals(
@@ -1439,6 +2181,11 @@ def resolve_http_caller_context(
     require_client_cert: bool = False,
     enforce_strict_shared_token: bool = False,
     allow_unauthenticated_loopback: bool = False,
+    token_pubkey_pem: bytes | None = None,
+    token_hmac_secret: bytes | None = None,
+    expected_token_issuer: str | None = None,
+    expected_token_audience: str | None = None,
+    revocation_registry: CredentialRevocationRegistry | None = None,
 ) -> CallerContext:
     """Resolve caller context from HTTP headers, strictly verifying credentials and delegation."""
     auth_header = headers.get("authorization", "").strip()
@@ -1450,9 +2197,12 @@ def resolve_http_caller_context(
 
     claimed_delegation = header_delegated_by or header_parent
     reg = delegation_registry or get_default_delegation_registry()
+    rev_reg = revocation_registry or get_default_revocation_registry()
     has_server_auth = bool(
         (expected_token and expected_token.strip())
         or (token_principals is not None and len(token_principals) > 0)
+        or token_pubkey_pem is not None
+        or token_hmac_secret is not None
     )
 
     # 0. Validate transport-layer mTLS identity if required or present
@@ -1515,6 +2265,24 @@ def resolve_http_caller_context(
         token = auth_header[len("Bearer ") :].strip()
         if not token:
             raise IdentitySecurityError("Bearer token cannot be empty")
+
+        if token.startswith("act1.") and (
+            token_pubkey_pem is not None or token_hmac_secret is not None
+        ):
+            ctx = verify_signed_principal_token(
+                token,
+                pubkey_pem=token_pubkey_pem,
+                hmac_secret=token_hmac_secret,
+                expected_issuer=expected_token_issuer,
+                expected_audience=expected_token_audience or header_audience,
+                revocation_registry=rev_reg,
+            )
+            if client_identity and not ctx.is_agent_allowed(client_identity):
+                raise IdentitySecurityError(
+                    f"Conflicting identity claim: authenticated principal '{ctx.principal_id}' "
+                    f"cannot assert identity '{client_identity}'"
+                )
+            return _bind_transport_identity(ctx)
 
         # When server authentication is configured, token MUST match server config
         if has_server_auth:

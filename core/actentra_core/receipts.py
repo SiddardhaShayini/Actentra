@@ -103,6 +103,35 @@ class ReceiptRecord:
     prev_hash: str
     entry_hash: str
     evidence_status: str | None = None
+    initiating_principal_id: str | None = None
+    effective_principal_id: str | None = None
+    delegating_principal_id: str | None = None
+    delegation_grant_id: str | None = None
+    auth_method: str | None = None
+    auth_assurance: str | None = None
+    provenance_digest: str | None = None
+    taint_level: str | None = None
+    claimed_identity: str | None = None
+
+    @property
+    def identity_evidence_classification(self) -> str:
+        """Classify authenticated, caller-claimed, and pre-Phase 4 historical receipts."""
+        phase4_fields = (
+            self.initiating_principal_id,
+            self.effective_principal_id,
+            self.delegating_principal_id,
+            self.delegation_grant_id,
+            self.auth_method,
+            self.auth_assurance,
+            self.provenance_digest,
+            self.taint_level,
+            self.claimed_identity,
+        )
+        if all(v is None for v in phase4_fields):
+            return "historical_pre_phase4"
+        if self.auth_method and self.auth_assurance and self.auth_assurance != "unauthenticated":
+            return "authenticated"
+        return "caller_claimed_only"
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -126,6 +155,20 @@ class ReceiptRecord:
         }
         if self.evidence_status is not None:
             d["evidence_status"] = self.evidence_status
+        for k, v in (
+            ("initiating_principal_id", self.initiating_principal_id),
+            ("effective_principal_id", self.effective_principal_id),
+            ("delegating_principal_id", self.delegating_principal_id),
+            ("delegation_grant_id", self.delegation_grant_id),
+            ("auth_method", self.auth_method),
+            ("auth_assurance", self.auth_assurance),
+            ("provenance_digest", self.provenance_digest),
+            ("taint_level", self.taint_level),
+            ("claimed_identity", self.claimed_identity),
+        ):
+            if v is not None:
+                d[k] = v
+        d["identity_evidence_classification"] = self.identity_evidence_classification
         return d
 
 
@@ -225,6 +268,15 @@ def _compute_entry_hash(
     ts: str,
     prev_hash: str,
     evidence_status: str | None = None,
+    initiating_principal_id: str | None = None,
+    effective_principal_id: str | None = None,
+    delegating_principal_id: str | None = None,
+    delegation_grant_id: str | None = None,
+    auth_method: str | None = None,
+    auth_assurance: str | None = None,
+    provenance_digest: str | None = None,
+    taint_level: str | None = None,
+    claimed_identity: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "seq": seq,
@@ -246,6 +298,19 @@ def _compute_entry_hash(
     }
     if evidence_status is not None:
         payload["evidence_status"] = evidence_status
+    for k, v in (
+        ("initiating_principal_id", initiating_principal_id),
+        ("effective_principal_id", effective_principal_id),
+        ("delegating_principal_id", delegating_principal_id),
+        ("delegation_grant_id", delegation_grant_id),
+        ("auth_method", auth_method),
+        ("auth_assurance", auth_assurance),
+        ("provenance_digest", provenance_digest),
+        ("taint_level", taint_level),
+        ("claimed_identity", claimed_identity),
+    ):
+        if v is not None:
+            payload[k] = v
     return hash_canonical(payload)
 
 
@@ -253,6 +318,10 @@ def _row_to_receipt_record(row: tuple[Any, ...]) -> ReceiptRecord:
     risk_list = json.loads(str(row[9]))
     rec_type: Literal["decision", "outcome"] = "decision" if row[1] == "decision" else "outcome"
     evidence_status = str(row[17]) if len(row) > 17 and row[17] is not None else None
+
+    def _opt_str(idx: int) -> str | None:
+        return str(row[idx]) if len(row) > idx and row[idx] is not None else None
+
     return ReceiptRecord(
         seq=int(row[0]),
         record_type=rec_type,
@@ -272,7 +341,26 @@ def _row_to_receipt_record(row: tuple[Any, ...]) -> ReceiptRecord:
         prev_hash=str(row[15]),
         entry_hash=str(row[16]),
         evidence_status=evidence_status,
+        initiating_principal_id=_opt_str(18),
+        effective_principal_id=_opt_str(19),
+        delegating_principal_id=_opt_str(20),
+        delegation_grant_id=_opt_str(21),
+        auth_method=_opt_str(22),
+        auth_assurance=_opt_str(23),
+        provenance_digest=_opt_str(24),
+        taint_level=_opt_str(25),
+        claimed_identity=_opt_str(26),
     )
+
+
+_RECEIPT_SELECT_COLS = (
+    "seq, record_type, crossing_id, session_id, canonical_hash, "
+    "policy_version, verdict, rule_id, reason, risk_tags_json, "
+    "shadow, status, result_hash, error, ts, prev_hash, entry_hash, "
+    "evidence_status, initiating_principal_id, effective_principal_id, "
+    "delegating_principal_id, delegation_grant_id, auth_method, auth_assurance, "
+    "provenance_digest, taint_level, claimed_identity"
+)
 
 
 class ReceiptStore:
@@ -337,7 +425,16 @@ class ReceiptStore:
                             'locally_observed', 'caller_reported', 'externally_verified',
                             'stale', 'unknown'
                         ) OR evidence_status IS NULL
-                    )
+                    ),
+                    initiating_principal_id TEXT,
+                    effective_principal_id TEXT,
+                    delegating_principal_id TEXT,
+                    delegation_grant_id TEXT,
+                    auth_method TEXT,
+                    auth_assurance TEXT,
+                    provenance_digest TEXT,
+                    taint_level TEXT,
+                    claimed_identity TEXT
                 );
                 """
             )
@@ -524,6 +621,48 @@ class ReceiptStore:
                     "'stale', 'unknown') OR evidence_status IS NULL"
                     ");"
                 )
+
+            # Phase 4: Safe migrations for identity, delegation, and provenance evidence
+            for col_name in (
+                "initiating_principal_id",
+                "effective_principal_id",
+                "delegating_principal_id",
+                "delegation_grant_id",
+                "auth_method",
+                "auth_assurance",
+                "provenance_digest",
+                "taint_level",
+                "claimed_identity",
+            ):
+                with contextlib.suppress(sqlite3.OperationalError):
+                    conn.execute(f"ALTER TABLE receipts ADD COLUMN {col_name} TEXT;")
+
+            # Phase 4: Durable delegation grants & credential revocations
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS delegation_grants (
+                    grant_id TEXT PRIMARY KEY,
+                    delegator_id TEXT NOT NULL,
+                    delegatee_id TEXT NOT NULL,
+                    parent_grant_id TEXT,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    expires_at REAL,
+                    grant_json TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_credentials (
+                    revocation_key TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    reason TEXT,
+                    revoked_by TEXT,
+                    revoked_at REAL NOT NULL
+                );
+                """
+            )
 
             # Phase 5: Typed evidence records table
             conn.execute(
@@ -862,6 +1001,15 @@ class ReceiptStore:
         ts: str | None = None,
         envelope: ActionEnvelope | None = None,
         observation: ObservationRecord | None = None,
+        initiating_principal_id: str | None = None,
+        effective_principal_id: str | None = None,
+        delegating_principal_id: str | None = None,
+        delegation_grant_id: str | None = None,
+        auth_method: str | None = None,
+        auth_assurance: str | None = None,
+        provenance_digest: str | None = None,
+        taint_level: str | None = None,
+        claimed_identity: str | None = None,
     ) -> ReceiptRecord:
         stamp = ts or utc_now_iso()
         risk_json = canonicalize_json(list(risk_tags))
@@ -905,6 +1053,15 @@ class ReceiptStore:
                 ts=stamp,
                 prev_hash=prev_hash,
                 evidence_status=evidence_status,
+                initiating_principal_id=initiating_principal_id,
+                effective_principal_id=effective_principal_id,
+                delegating_principal_id=delegating_principal_id,
+                delegation_grant_id=delegation_grant_id,
+                auth_method=auth_method,
+                auth_assurance=auth_assurance,
+                provenance_digest=provenance_digest,
+                taint_level=taint_level,
+                claimed_identity=claimed_identity,
             )
 
             conn.execute(
@@ -913,8 +1070,11 @@ class ReceiptStore:
                     seq, record_type, crossing_id, session_id, canonical_hash,
                     policy_version, verdict, rule_id, reason, risk_tags_json,
                     shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                    evidence_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    evidence_status, initiating_principal_id, effective_principal_id,
+                    delegating_principal_id, delegation_grant_id, auth_method, auth_assurance,
+                    provenance_digest, taint_level, claimed_identity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     next_seq,
@@ -935,6 +1095,15 @@ class ReceiptStore:
                     prev_hash,
                     entry_hash,
                     evidence_status,
+                    initiating_principal_id,
+                    effective_principal_id,
+                    delegating_principal_id,
+                    delegation_grant_id,
+                    auth_method,
+                    auth_assurance,
+                    provenance_digest,
+                    taint_level,
+                    claimed_identity,
                 ),
             )
             if envelope is not None:
@@ -999,9 +1168,32 @@ class ReceiptStore:
             prev_hash=prev_hash,
             entry_hash=entry_hash,
             evidence_status=evidence_status,
+            initiating_principal_id=initiating_principal_id,
+            effective_principal_id=effective_principal_id,
+            delegating_principal_id=delegating_principal_id,
+            delegation_grant_id=delegation_grant_id,
+            auth_method=auth_method,
+            auth_assurance=auth_assurance,
+            provenance_digest=provenance_digest,
+            taint_level=taint_level,
+            claimed_identity=claimed_identity,
         )
 
-    def record_decision(self, envelope: ActionEnvelope, decision: Decision) -> ReceiptRecord:
+    def record_decision(
+        self,
+        envelope: ActionEnvelope,
+        decision: Decision,
+        *,
+        initiating_principal_id: str | None = None,
+        effective_principal_id: str | None = None,
+        delegating_principal_id: str | None = None,
+        delegation_grant_id: str | None = None,
+        auth_method: str | None = None,
+        auth_assurance: str | None = None,
+        provenance_digest: str | None = None,
+        taint_level: str | None = None,
+        claimed_identity: str | None = None,
+    ) -> ReceiptRecord:
         """Persist an immutable decision record and envelope atomically (I5)."""
         return self._append_record(
             record_type="decision",
@@ -1019,6 +1211,15 @@ class ReceiptStore:
             error=None,
             ts=envelope.ts,
             envelope=envelope,
+            initiating_principal_id=initiating_principal_id,
+            effective_principal_id=effective_principal_id,
+            delegating_principal_id=delegating_principal_id,
+            delegation_grant_id=delegation_grant_id,
+            auth_method=auth_method,
+            auth_assurance=auth_assurance,
+            provenance_digest=provenance_digest,
+            taint_level=taint_level,
+            claimed_identity=claimed_identity,
         )
 
     def get_envelope(
@@ -1079,6 +1280,15 @@ class ReceiptStore:
         reason: str | None = None,
         evidence_status: str | None = None,
         observation: ObservationRecord | None = None,
+        initiating_principal_id: str | None = None,
+        effective_principal_id: str | None = None,
+        delegating_principal_id: str | None = None,
+        delegation_grant_id: str | None = None,
+        auth_method: str | None = None,
+        auth_assurance: str | None = None,
+        provenance_digest: str | None = None,
+        taint_level: str | None = None,
+        claimed_identity: str | None = None,
     ) -> ReceiptRecord:
         """Append an immutable outcome record (success, failure, unknown, or blocked)."""
         if status not in _VALID_OUTCOMES:
@@ -1117,22 +1327,128 @@ class ReceiptStore:
             error=safe_error,
             evidence_status=ev_status,
             observation=observation,
+            initiating_principal_id=initiating_principal_id,
+            effective_principal_id=effective_principal_id,
+            delegating_principal_id=delegating_principal_id,
+            delegation_grant_id=delegation_grant_id,
+            auth_method=auth_method,
+            auth_assurance=auth_assurance,
+            provenance_digest=provenance_digest,
+            taint_level=taint_level,
+            claimed_identity=claimed_identity,
         )
+
+    def save_delegation_grant(self, grant: Any) -> None:
+        """Persist a DelegationGrant in SQLite for restart durability."""
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO delegation_grants (
+                        grant_id, delegator_id, delegatee_id, parent_grant_id,
+                        revoked, expires_at, grant_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        grant.grant_id,
+                        grant.delegator_id,
+                        grant.delegatee_id,
+                        grant.parent_grant_id,
+                        1 if grant.revoked else 0,
+                        grant.expires_at,
+                        canonicalize_json(grant.to_dict()),
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to persist delegation grant: {exc}") from exc
+        finally:
+            conn.close()
+
+    def load_delegation_grants(self) -> list[dict[str, Any]]:
+        """Load all persisted delegation grant dicts from SQLite."""
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT grant_json FROM delegation_grants;").fetchall()
+            return [json.loads(str(r[0])) for r in rows if r and r[0]]
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to load delegation grants: {exc}") from exc
+        finally:
+            conn.close()
+
+    def mark_delegation_grant_revoked(self, grant_id: str) -> None:
+        """Mark a persisted delegation grant as revoked."""
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE delegation_grants SET revoked = 1 WHERE grant_id = ?;",
+                    (grant_id,),
+                )
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to mark delegation grant revoked: {exc}") from exc
+        finally:
+            conn.close()
+
+    def save_revocation(
+        self,
+        *,
+        kind: str,
+        target_id: str,
+        reason: str = "manual_revocation",
+        revoked_by: str | None = None,
+    ) -> None:
+        """Persist a credential, principal, or session revocation in SQLite."""
+        rev_key = f"{kind}:{target_id}"
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO revoked_credentials (
+                        revocation_key, kind, target_id, reason, revoked_by, revoked_at
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (rev_key, kind, target_id, reason, revoked_by, time.time()),
+                )
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to persist revocation: {exc}") from exc
+        finally:
+            conn.close()
+
+    def load_revocations(self) -> list[dict[str, Any]]:
+        """Load persisted revocations from SQLite."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT kind, target_id, reason, revoked_by, revoked_at FROM revoked_credentials;"
+            ).fetchall()
+            return [
+                {
+                    "kind": str(r[0]),
+                    "target_id": str(r[1]),
+                    "reason": r[2],
+                    "revoked_by": r[3],
+                    "revoked_at": float(r[4]),
+                }
+                for r in rows
+            ]
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to load revocations: {exc}") from exc
+        finally:
+            conn.close()
 
     def get_decision_receipt(self, crossing_id: str) -> ReceiptRecord | None:
         """Fetch the decision receipt record for a crossing_id if one exists."""
         conn = self._connect()
         try:
             row = conn.execute(
-                """
-                SELECT seq, record_type, crossing_id, session_id, canonical_hash,
-                       policy_version, verdict, rule_id, reason, risk_tags_json,
-                       shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                       evidence_status
+                f"""
+                SELECT {_RECEIPT_SELECT_COLS}
                 FROM receipts
                 WHERE crossing_id = ? AND record_type = 'decision'
                 ORDER BY seq DESC LIMIT 1;
-                """,
+                """,  # noqa: S608
                 (crossing_id,),
             ).fetchone()
             if row is None:
@@ -1150,15 +1466,12 @@ class ReceiptStore:
         conn = self._connect()
         try:
             row = conn.execute(
-                """
-                SELECT seq, record_type, crossing_id, session_id, canonical_hash,
-                       policy_version, verdict, rule_id, reason, risk_tags_json,
-                       shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                       evidence_status
+                f"""
+                SELECT {_RECEIPT_SELECT_COLS}
                 FROM receipts
                 WHERE crossing_id = ? AND record_type = 'outcome'
                 ORDER BY seq DESC LIMIT 1;
-                """,
+                """,  # noqa: S608
                 (crossing_id,),
             ).fetchone()
             if row is None:
@@ -1413,28 +1726,22 @@ class ReceiptStore:
             cursor = conn.cursor()
             if reverse:
                 cursor.execute(
-                    """
-                    SELECT seq, record_type, crossing_id, session_id, canonical_hash,
-                           policy_version, verdict, rule_id, reason, risk_tags_json,
-                           shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                           evidence_status
+                    f"""
+                    SELECT {_RECEIPT_SELECT_COLS}
                     FROM receipts
                     WHERE seq <= ?
                     ORDER BY seq DESC;
-                    """,
+                    """,  # noqa: S608
                     (start_seq if start_seq > 1 else 999999999999,),
                 )
             else:
                 cursor.execute(
-                    """
-                    SELECT seq, record_type, crossing_id, session_id, canonical_hash,
-                           policy_version, verdict, rule_id, reason, risk_tags_json,
-                           shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                           evidence_status
+                    f"""
+                    SELECT {_RECEIPT_SELECT_COLS}
                     FROM receipts
                     WHERE seq >= ?
                     ORDER BY seq ASC;
-                    """,
+                    """,  # noqa: S608
                     (start_seq,),
                 )
 
@@ -1475,15 +1782,12 @@ class ReceiptStore:
         try:
             # Read rows to archive
             rows = source_conn.execute(
-                """
-                SELECT seq, record_type, crossing_id, session_id, canonical_hash,
-                       policy_version, verdict, rule_id, reason, risk_tags_json,
-                       shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                       evidence_status
+                f"""
+                SELECT {_RECEIPT_SELECT_COLS}
                 FROM receipts
                 WHERE seq < ?
                 ORDER BY seq ASC;
-                """,
+                """,  # noqa: S608
                 (before_seq,),
             ).fetchall()
 
@@ -1512,14 +1816,12 @@ class ReceiptStore:
                     envelope_rows,
                 )
                 archive_conn.executemany(
-                    """
+                    f"""
                     INSERT OR REPLACE INTO receipts
-                        (seq, record_type, crossing_id, session_id, canonical_hash,
-                         policy_version, verdict, rule_id, reason, risk_tags_json,
-                         shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                         evidence_status)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
+                        ({_RECEIPT_SELECT_COLS})
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                              ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,  # noqa: S608
                     rows,
                 )
 
@@ -1543,14 +1845,11 @@ class ReceiptStore:
         conn = self._connect()
         try:
             row = conn.execute(
-                """
-                SELECT seq, record_type, crossing_id, session_id, canonical_hash,
-                       policy_version, verdict, rule_id, reason, risk_tags_json,
-                       shadow, status, result_hash, error, ts, prev_hash, entry_hash,
-                       evidence_status
+                f"""
+                SELECT {_RECEIPT_SELECT_COLS}
                 FROM receipts
                 ORDER BY seq DESC LIMIT 1;
-                """
+                """  # noqa: S608
             ).fetchone()
             if row is None:
                 return None
@@ -1576,13 +1875,14 @@ class ReceiptStore:
         envelope: ActionEnvelope,
         decision: Decision,
         ttl_seconds: float = 300.0,
+        approval_context_hash: str | None = None,
     ) -> PendingApprovalRecord:
         """Persist a pending approval in SQLite WAL surviving process restarts."""
         now = time.time()
         expires_at = now + ttl_seconds
         risk_json = canonicalize_json(list(decision.risk_tags))
         params_json = canonicalize_json(envelope.action.params)
-        approval_ctx_hash = compute_approval_context_hash(
+        approval_ctx_hash = approval_context_hash or compute_approval_context_hash(
             envelope=envelope,
             policy_version=decision.policy_version,
         )
@@ -4685,6 +4985,15 @@ def verify_log(
                 ts=rec.ts,
                 prev_hash=rec.prev_hash,
                 evidence_status=rec.evidence_status,
+                initiating_principal_id=rec.initiating_principal_id,
+                effective_principal_id=rec.effective_principal_id,
+                delegating_principal_id=rec.delegating_principal_id,
+                delegation_grant_id=rec.delegation_grant_id,
+                auth_method=rec.auth_method,
+                auth_assurance=rec.auth_assurance,
+                provenance_digest=rec.provenance_digest,
+                taint_level=rec.taint_level,
+                claimed_identity=rec.claimed_identity,
             )
             if computed != rec.entry_hash:
                 errors.append(

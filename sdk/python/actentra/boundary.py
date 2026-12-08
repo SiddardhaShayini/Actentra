@@ -53,10 +53,11 @@ from actentra_core.envelope import (
     compute_approval_context_hash,
 )
 from actentra_core.evidence import EvidenceTier, build_evidence_record
-from actentra_core.identity import CallerContext
+from actentra_core.identity import CallerContext, IdentitySecurityError
 from actentra_core.observability import get_global_metrics
 from actentra_core.observations import ObservationRecord, build_observation
 from actentra_core.policy import PolicyEngine, PolicyPack, load_policy_file, load_policy_yaml
+from actentra_core.provenance import compute_provenance_digest
 from actentra_core.receipts import (
     ReceiptError,
     ReceiptRecord,
@@ -299,6 +300,38 @@ def cli_approval_prompt(envelope: ActionEnvelope, decision: Decision) -> bool:
     except EOFError:
         return False
     return answer in ("y", "yes")
+
+
+def _receipt_security_evidence(
+    envelope: ActionEnvelope,
+    caller_context: CallerContext | None,
+) -> dict[str, str | None]:
+    """Extract non-secret Phase 4 identity, delegation, and provenance evidence for receipts."""
+    prov_digest = compute_provenance_digest(envelope.provenance)
+    if caller_context is None:
+        return {
+            "effective_principal_id": envelope.agent.id,
+            "provenance_digest": prov_digest,
+            "taint_level": envelope.max_taint,
+            "claimed_identity": envelope.agent.id,
+        }
+    return {
+        "initiating_principal_id": caller_context.original_initiating_principal_id,
+        "effective_principal_id": caller_context.effective_principal_id,
+        "delegating_principal_id": caller_context.delegated_by,
+        "delegation_grant_id": caller_context.delegation_grant_id,
+        "auth_method": (
+            caller_context.credential.auth_method if caller_context.credential else None
+        ),
+        "auth_assurance": (
+            caller_context.credential.assurance_level.value
+            if caller_context.credential
+            else ("unauthenticated" if not caller_context.authenticated else None)
+        ),
+        "provenance_digest": prov_digest,
+        "taint_level": envelope.max_taint,
+        "claimed_identity": caller_context.claimed_identity or envelope.agent.id,
+    }
 
 
 class Boundary:
@@ -610,10 +643,30 @@ class Boundary:
     def is_frozen(self) -> bool:
         return bool(self._engine.frozen)
 
-    def _has_valid_approval(self, envelope: ActionEnvelope) -> bool:
+    def _has_valid_approval(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        caller_context: CallerContext | None = None,
+    ) -> bool:
         expected_ctx_hash = compute_approval_context_hash(
             envelope=envelope,
             policy_version=self._engine.policy.policy_version,
+            authenticated_principal_id=(
+                caller_context.authenticated_identity if caller_context else None
+            ),
+            effective_principal_id=(
+                caller_context.effective_principal_id if caller_context else None
+            ),
+            initiating_principal_id=(
+                caller_context.original_initiating_principal_id if caller_context else None
+            ),
+            delegating_principal_id=(
+                caller_context.delegated_by if caller_context else None
+            ),
+            delegation_grant_id=(
+                caller_context.delegation_grant_id if caller_context else None
+            ),
         )
         with self._lock:
             key = (envelope.session_id, envelope.canonical_hash)
@@ -670,11 +723,27 @@ class Boundary:
         envelope: ActionEnvelope,
         *,
         policy_version: str | None = None,
+        caller_context: CallerContext | None = None,
     ) -> str:
         """Pre-approve an envelope bound to its full authorization context hash."""
         ctx_hash = compute_approval_context_hash(
             envelope=envelope,
             policy_version=policy_version or self._engine.policy.policy_version,
+            authenticated_principal_id=(
+                caller_context.authenticated_identity if caller_context else None
+            ),
+            effective_principal_id=(
+                caller_context.effective_principal_id if caller_context else None
+            ),
+            initiating_principal_id=(
+                caller_context.original_initiating_principal_id if caller_context else None
+            ),
+            delegating_principal_id=(
+                caller_context.delegated_by if caller_context else None
+            ),
+            delegation_grant_id=(
+                caller_context.delegation_grant_id if caller_context else None
+            ),
         )
         self.grant_approval(
             canonical_hash=envelope.canonical_hash,
@@ -994,6 +1063,17 @@ class Boundary:
             )
             raise ActionBlockedError(deny_decision, "UNAUTHENTICATED_CALLER")
         if ctx is not None and ctx.authenticated:
+            try:
+                ctx.validate_lifecycle(allow_local_dev=True)
+            except IdentitySecurityError as exc:
+                deny_decision = Decision(
+                    verdict=Verdict.DENY,
+                    rule_id="identity:lifecycle-invalid",
+                    reason=str(exc),
+                    policy_version=self._engine.policy.policy_version,
+                    canonical_hash="sha256:" + ("0" * 64),
+                )
+                raise ActionBlockedError(deny_decision, "IDENTITY_LIFECYCLE_INVALID") from exc
             if not ctx.is_agent_allowed(self._agent_id):
                 deny_decision = Decision(
                     verdict=Verdict.DENY,
@@ -1015,6 +1095,18 @@ class Boundary:
                     canonical_hash="sha256:" + ("0" * 64),
                 )
                 raise ActionBlockedError(deny_decision, "SCOPE_DENIED")
+            if not ctx.is_action_allowed_by_delegation(tool=tool, verb=verb, resource=resource):
+                deny_decision = Decision(
+                    verdict=Verdict.DENY,
+                    rule_id="identity:delegation-scope-denied",
+                    reason=(
+                        f"Delegation grant for '{ctx.principal_id}' does not permit "
+                        f"{tool} ({verb}) on {resource}"
+                    ),
+                    policy_version=self._engine.policy.policy_version,
+                    canonical_hash="sha256:" + ("0" * 64),
+                )
+                raise ActionBlockedError(deny_decision, "DELEGATION_SCOPE_DENIED")
 
         warrant_obj = self._check_warrant(
             warrant,
@@ -1051,10 +1143,15 @@ class Boundary:
             prov_items.append(
                 ProvenanceItem(source=f"warrant:{warrant_obj.warrant_id}", trust="trusted")
             )
-        if self.get_session_taint(self._session_id) == "untrusted" and not any(
+        sess_taint = self.get_session_taint(self._session_id)
+        if sess_taint == "untrusted" and not any(
             p.trust == "untrusted" for p in prov_items
         ):
             prov_items.append(ProvenanceItem(source="session", trust="untrusted"))
+        elif sess_taint == "unknown" and not any(
+            p.trust in ("untrusted", "unknown") for p in prov_items
+        ):
+            prov_items.append(ProvenanceItem(source="session", trust="unknown"))
 
         try:
             envelope = build_envelope(
@@ -1138,7 +1235,11 @@ class Boundary:
                     policy_version=self._engine.policy.policy_version,
                     canonical_hash=envelope.canonical_hash,
                 )
-                self._store.record_decision(envelope, deny_decision)
+                self._store.record_decision(
+                    envelope,
+                    deny_decision,
+                    **_receipt_security_evidence(envelope, ctx),
+                )
                 self._store.transition_action_state(
                     envelope.crossing_id,
                     "failed",
@@ -1176,7 +1277,7 @@ class Boundary:
 
         # Handle ASK escalation bound to (session_id, canonical_hash) (I4).
         if decision.verdict == Verdict.ASK:
-            approved = self._has_valid_approval(envelope)
+            approved = self._has_valid_approval(envelope, caller_context=ctx)
             if not approved and self._approval_callback is not None:
                 try:
                     approved = bool(self._approval_callback(envelope, decision))
@@ -1207,7 +1308,11 @@ class Boundary:
                     would_verdict=decision.would_verdict,
                 )
             else:
-                self._store.record_decision(envelope, decision)
+                self._store.record_decision(
+                    envelope,
+                    decision,
+                    **_receipt_security_evidence(envelope, ctx),
+                )
                 self._store.transition_action_state(
                     envelope.crossing_id,
                     "failed",
@@ -1226,7 +1331,11 @@ class Boundary:
 
         # I5: No action may execute unless its decision record is durable.
         try:
-            self._store.record_decision(envelope, decision)
+            self._store.record_decision(
+                envelope,
+                decision,
+                **_receipt_security_evidence(envelope, ctx),
+            )
         except ReceiptError as exc:
             hold_decision = Decision(
                 verdict=Verdict.HOLD,
