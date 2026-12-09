@@ -138,7 +138,7 @@ def test_cross_tenant_isolation_across_receipts_approvals_sessions_and_leases(
     assert sess_a["tenant_id"] == "tenant-a"
 
     lease_a = services.acquire_resource_lease(
-        "path:C:/workspace/file.txt",
+        f"path:{tmp_path / 'workspace' / 'file.txt'}",
         owner_agent_id="agent-a",
         session_id="sess-a-1",
         caller_context=caller_a,
@@ -151,7 +151,7 @@ def test_cross_tenant_isolation_across_receipts_approvals_sessions_and_leases(
         {
             "tool": "fs",
             "verb": "read",
-            "resource": "path:C:/workspace/file.txt",
+            "resource": f"path:{tmp_path / 'workspace' / 'file.txt'}",
             "session_id": "sess-a-1",
             "agent_id": "agent-a",
         },
@@ -166,7 +166,7 @@ def test_cross_tenant_isolation_across_receipts_approvals_sessions_and_leases(
         {
             "tool": "fs",
             "verb": "write",
-            "resource": "path:C:/workspace/file.txt",
+            "resource": f"path:{tmp_path / 'workspace' / 'file.txt'}",
             "session_id": "sess-a-1",
             "agent_id": "agent-a",
         },
@@ -220,11 +220,12 @@ def test_tenant_identity_substitution_rejected_across_protocol_adapter_and_servi
     )
 
     # 1. AppServices rejects agent-supplied tenant_id mismatch
+    res_path = f"path:{tmp_path / 'workspace' / 'file.txt'}"
     resp = services.submit_crossing(
         {
             "tool": "fs",
             "verb": "read",
-            "resource": "path:C:/workspace/file.txt",
+            "resource": res_path,
             "session_id": "sess-1",
             "agent_id": "agent-a",
             "tenant_id": "tenant-b",
@@ -245,7 +246,7 @@ def test_tenant_identity_substitution_rejected_across_protocol_adapter_and_servi
         agent_id="agent-a",
         tool="fs",
         verb="read",
-        resource="path:C:/workspace/file.txt",
+        resource=res_path,
         params={},
         caller_context=caller_a,
         tenant_id="tenant-b",
@@ -264,7 +265,7 @@ def test_tenant_identity_substitution_rejected_across_protocol_adapter_and_servi
         "action": {
             "tool": "fs",
             "verb": "read",
-            "resource": "path:C:/workspace/file.txt",
+            "resource": res_path,
             "params": {},
         },
     }
@@ -322,7 +323,7 @@ def test_worker_runtime_rejects_tenant_id_tampering(tmp_path: Path) -> None:
     env = build_envelope(
         tool="fs",
         verb="read",
-        resource="path:C:/workspace/readme.md",
+        resource=f"path:{tmp_path / 'workspace' / 'readme.md'}",
         session_id="s1",
         agent_id="a1",
         tenant_id="tenant-a",

@@ -202,7 +202,7 @@ def test_tenant_scoped_audit_export_retention_and_nonblocking_siem_sink(
         {
             "tool": "fs",
             "verb": "read",
-            "resource": "path:C:/workspace/a.txt",
+            "resource": f"path:{tmp_path / 'workspace' / 'a.txt'}",
             "session_id": "sa",
             "agent_id": "agent-1",
         },
@@ -213,7 +213,7 @@ def test_tenant_scoped_audit_export_retention_and_nonblocking_siem_sink(
         {
             "tool": "fs",
             "verb": "read",
-            "resource": "path:C:/workspace/b.txt",
+            "resource": f"path:{tmp_path / 'workspace' / 'b.txt'}",
             "session_id": "sb",
             "agent_id": "agent-1",
         },

@@ -257,7 +257,7 @@ def test_approval_sod_revocation_and_quorum(tmp_path: Path) -> None:
         {
             "tool": "fs",
             "verb": "write",
-            "resource": "path:C:/workspace/out.txt",
+            "resource": f"path:{tmp_path / 'workspace' / 'out.txt'}",
             "session_id": "s1",
             "agent_id": "agent-1",
         },
@@ -295,7 +295,7 @@ def test_approval_sod_revocation_and_quorum(tmp_path: Path) -> None:
     env2 = build_envelope(
         tool="fs",
         verb="write",
-        resource="path:C:/workspace/quorum.txt",
+        resource=f"path:{tmp_path / 'workspace' / 'quorum.txt'}",
         session_id="s1",
         agent_id="agent-1",
         tenant_id="tenant-a",

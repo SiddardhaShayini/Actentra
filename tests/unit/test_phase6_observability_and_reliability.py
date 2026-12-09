@@ -135,7 +135,7 @@ def test_restart_recovery_preserves_unknown_outcomes_and_reconciles_inflight(
     env = build_envelope(
         tool="fs",
         verb="read",
-        resource="path:C:/workspace/crash.txt",
+        resource=f"path:{tmp_path / 'workspace' / 'crash.txt'}",
         session_id="s-crash",
         agent_id="agent-1",
         idempotency_key="idem-crash-1",
