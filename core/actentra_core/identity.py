@@ -28,10 +28,13 @@ from typing import Any
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from cryptography.hazmat.primitives.serialization import (
     load_pem_private_key,
     load_pem_public_key,
@@ -44,6 +47,157 @@ from actentra_core.canonicalize import (
     canonicalize_unicode,
     match_resource_pattern,
 )
+
+DEFAULT_TENANT_ID = "default"
+
+
+def normalize_tenant_id(tenant_id: str | None) -> str:
+    """Normalize a tenant identifier; raises IdentitySecurityError if blank."""
+    if tenant_id is None:
+        return DEFAULT_TENANT_ID
+    clean = canonicalize_unicode(str(tenant_id)).strip()
+    if not clean:
+        raise IdentitySecurityError("tenant_id cannot be empty")
+    return clean
+
+
+class EnterpriseRole(StrEnum):
+    """Minimal enterprise RBAC roles with explicit, non-overlapping responsibilities."""
+
+    ORG_ADMIN = "org_admin"
+    SECURITY_ADMIN = "security_admin"
+    POLICY_ADMIN = "policy_admin"
+    OPERATOR = "operator"
+    AUDITOR = "auditor"
+    DEVELOPER = "developer"
+    READ_ONLY = "read_only"
+
+
+ADMIN_ONLY_ROLES: frozenset[EnterpriseRole] = frozenset(
+    {
+        EnterpriseRole.ORG_ADMIN,
+        EnterpriseRole.SECURITY_ADMIN,
+        EnterpriseRole.POLICY_ADMIN,
+        EnterpriseRole.AUDITOR,
+    }
+)
+
+_OPERATOR_CAPABLE_ROLES: frozenset[str] = frozenset(
+    {
+        EnterpriseRole.ORG_ADMIN.value,
+        EnterpriseRole.SECURITY_ADMIN.value,
+        EnterpriseRole.OPERATOR.value,
+    }
+)
+
+ROLE_PERMISSIONS: dict[EnterpriseRole, frozenset[str]] = {
+    EnterpriseRole.ORG_ADMIN: frozenset(
+        {
+            "tenants:manage",
+            "tenants:read",
+            "roles:assign",
+            "roles:revoke",
+            "roles:read",
+            "principals:manage",
+            "sessions:read",
+            "sessions:revoke",
+            "admin:audit:read",
+        }
+    ),
+    EnterpriseRole.SECURITY_ADMIN: frozenset(
+        {
+            "system:freeze",
+            "system:unfreeze",
+            "credentials:revoke",
+            "keys:rotate",
+            "policies:approve",
+            "policies:activate",
+            "policies:rollback",
+            "policies:retire",
+            "policies:read",
+            "approvals:revoke",
+            "approvals:read",
+            "crossings:read",
+            "audit:verify",
+            "roles:read",
+            "admin:audit:read",
+        }
+    ),
+    EnterpriseRole.POLICY_ADMIN: frozenset(
+        {
+            "policies:read",
+            "policies:write",
+            "policies:lint",
+            "policies:canary",
+            "policies:submit",
+        }
+    ),
+    EnterpriseRole.OPERATOR: frozenset(
+        {
+            "crossings:read",
+            "crossings:execute",
+            "crossings:approve",
+            "approvals:read",
+            "approvals:write",
+            "leases:read",
+            "leases:acquire",
+            "leases:release",
+            "handoffs:read",
+            "handoffs:create",
+            "handoffs:advance",
+            "handoffs:verify",
+            "system:metrics",
+            "operator:access",
+        }
+    ),
+    EnterpriseRole.AUDITOR: frozenset(
+        {
+            "receipts:read",
+            "receipts:read_all",
+            "audit:verify",
+            "audit:export",
+            "policies:read",
+            "approvals:read",
+            "crossings:read",
+            "sessions:read",
+            "leases:read",
+            "observations:read",
+            "evidence:read",
+            "trace:read",
+            "admin:audit:read",
+        }
+    ),
+    EnterpriseRole.DEVELOPER: frozenset(
+        {
+            "crossings:submit",
+            "crossings:propose",
+            "crossings:simulate",
+            "crossings:read",
+            "policies:read",
+            "policies:lint",
+            "sessions:create",
+            "sessions:read",
+        }
+    ),
+    EnterpriseRole.READ_ONLY: frozenset(
+        {
+            "system:health",
+            "policies:read",
+        }
+    ),
+}
+
+
+def scopes_for_roles(roles: tuple[str, ...] | list[str]) -> frozenset[str]:
+    """Resolve explicit permission scopes granted by a collection of EnterpriseRoles."""
+    granted: set[str] = set()
+    for r in roles:
+        try:
+            role_enum = EnterpriseRole(str(r).strip().lower())
+        except ValueError:
+            continue
+        granted.update(ROLE_PERMISSIONS.get(role_enum, frozenset()))
+    return frozenset(granted)
 
 
 class PrincipalType(StrEnum):
@@ -297,6 +451,8 @@ class DelegationGrant:
     allow_subdelegation: bool | None = None
     original_principal_id: str | None = None
     policy_constraints: dict[str, Any] | None = None
+    tenant_id: str = DEFAULT_TENANT_ID
+    cross_tenant_allowed: bool = False
 
     @property
     def can_subdelegate(self) -> bool:
@@ -567,6 +723,8 @@ class DelegationRegistry:
         allowed_resources: tuple[str, ...] | list[str] = ("*",),
         allow_subdelegation: bool | None = None,
         policy_constraints: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+        cross_tenant_allowed: bool = False,
     ) -> DelegationGrant:
         """Register a new delegation grant from an authenticated delegator."""
         if not delegator.authenticated:
@@ -687,6 +845,17 @@ class DelegationRegistry:
                             f"Delegation resource violation: resource '{r}' exceeds parent grant"
                         )
 
+        grant_tenant = normalize_tenant_id(
+            tenant_id if tenant_id is not None else delegator.tenant_id
+        )
+        if grant_tenant != delegator.tenant_id and not (
+            cross_tenant_allowed and delegator.is_platform_admin
+        ):
+            raise IdentitySecurityError(
+                f"Cross-tenant delegation denied: delegator in '{delegator.tenant_id}' "
+                f"cannot delegate for tenant '{grant_tenant}'"
+            )
+
         gid = grant_id or f"grant-{uuid.uuid4().hex[:12]}"
         grant_nonce = nonce or uuid.uuid4().hex
         grant_issuer = issuer or canonicalize_unicode(delegator.principal_id).strip()
@@ -709,6 +878,8 @@ class DelegationRegistry:
             nonce=grant_nonce,
             signature=signature,
             allowed_tools=tools_tuple,
+            tenant_id=grant_tenant,
+            cross_tenant_allowed=cross_tenant_allowed,
             allowed_verbs=verbs_tuple,
             allowed_resources=resources_tuple,
             allow_subdelegation=allow_subdelegation,
@@ -736,6 +907,7 @@ class DelegationRegistry:
         required_tool: str | None = None,
         required_verb: str | None = None,
         required_resource: str | None = None,
+        expected_tenant_id: str | None = None,
         audience: str | None = None,
         at_time: float | None = None,
         _visited_grants: set[str] | None = None,
@@ -795,6 +967,19 @@ class DelegationRegistry:
             raise IdentitySecurityError(
                 f"Delegation grant '{resolved_grant.grant_id}' is invalid or expired"
             )
+
+        # 4b. Tenant boundary check: delegation cannot cross tenant boundaries by default
+        if expected_tenant_id is not None:
+            clean_expected_tenant = normalize_tenant_id(expected_tenant_id)
+            if (
+                resolved_grant.tenant_id != clean_expected_tenant
+                and not resolved_grant.cross_tenant_allowed
+            ):
+                raise IdentitySecurityError(
+                    f"Cross-tenant delegation denied: grant '{resolved_grant.grant_id}' "
+                    f"is scoped to tenant '{resolved_grant.tenant_id}', "
+                    f"cannot be used in tenant '{clean_expected_tenant}'"
+                )
 
         # 5. Strict delegatee binding: The authenticated caller MUST be the intended delegatee
         clean_auth_del = canonicalize_unicode(authenticated_delegatee_id).strip().lower()
@@ -1325,6 +1510,36 @@ class CallerContext:
     credential: CredentialMetadata | None = None
     initiating_principal_id: str | None = None
     session_id: str | None = None
+    tenant_id: str = DEFAULT_TENANT_ID
+    org_id: str | None = None
+    team_id: str | None = None
+    app_id: str | None = None
+    roles: tuple[str, ...] = ()
+
+    @property
+    def is_admin_principal(self) -> bool:
+        """True if caller is an authenticated non-agent principal eligible for admin roles."""
+        return self.authenticated and self.principal_type not in (
+            PrincipalType.AUTHENTICATED_AGENT,
+            PrincipalType.DELEGATED_AGENT,
+            PrincipalType.UNAUTHENTICATED_CALLER,
+        )
+
+    def has_role(self, role: EnterpriseRole | str) -> bool:
+        """Check whether principal holds the specified EnterpriseRole."""
+        target = role.value if isinstance(role, EnterpriseRole) else str(role).strip().lower()
+        try:
+            role_enum = EnterpriseRole(target)
+        except ValueError:
+            return False
+        if role_enum in ADMIN_ONLY_ROLES and not self.is_admin_principal:
+            return False
+        return target in {str(r).strip().lower() for r in self.roles}
+
+    @property
+    def is_platform_admin(self) -> bool:
+        """True only when explicitly granted cross-tenant platform:admin scope."""
+        return self.authenticated and "platform:admin" in self.scopes
 
     @property
     def authenticated_identity(self) -> str:
@@ -1370,6 +1585,10 @@ class CallerContext:
             return False
         if "system:admin" in self.scopes or "*" in self.scopes:
             return True
+        if self.roles:
+            low_roles = {str(r).strip().lower() for r in self.roles}
+            if not (low_roles & _OPERATOR_CAPABLE_ROLES):
+                return False
         return self.principal_type in (
             PrincipalType.LOCAL_PROCESS,
             PrincipalType.AUTHENTICATED_OPERATOR,
@@ -1388,7 +1607,7 @@ class CallerContext:
         return False
 
     def has_scope(self, scope: str) -> bool:
-        """Check whether principal holds the specified permission scope."""
+        """Check whether principal holds the specified permission scope (via scopes or roles)."""
         if "*" in self.scopes or "system:admin" in self.scopes:
             return True
         if scope in self.scopes:
@@ -1396,6 +1615,15 @@ class CallerContext:
         if ":" in scope:
             prefix = scope.split(":", 1)[0]
             if f"{prefix}:*" in self.scopes:
+                return True
+        if self.roles:
+            effective_roles = tuple(
+                r
+                for r in self.roles
+                if self.is_admin_principal
+                or str(r).strip().lower() not in {ar.value for ar in ADMIN_ONLY_ROLES}
+            )
+            if scope in scopes_for_roles(effective_roles):
                 return True
         return False
 
@@ -1490,11 +1718,19 @@ class CallerContext:
         allow_local_dev: bool = True,
         expected_issuer: str | None = None,
         expected_session_id: str | None = None,
+        expected_tenant_id: str | None = None,
     ) -> None:
         """Verify caller authentication, credential validity, local-dev policy, and revocation."""
         if not self.authenticated:
             raise IdentitySecurityError(
                 f"Caller '{self.principal_id}' is not authenticated"
+            )
+        if not self.tenant_id or not self.tenant_id.strip():
+            raise IdentitySecurityError("Authenticated caller must have a non-empty tenant_id")
+        if expected_tenant_id is not None and self.tenant_id != expected_tenant_id:
+            raise IdentitySecurityError(
+                f"Tenant mismatch: caller bound to '{self.tenant_id}', "
+                f"expected '{expected_tenant_id}'"
             )
         if self.credential is not None:
             if not allow_local_dev and self.credential.is_local_dev:
@@ -1537,17 +1773,49 @@ class CallerContext:
             "effective_principal_id": self.effective_principal_id,
             "initiating_principal_id": self.original_initiating_principal_id,
             "session_id": self.session_id,
+            "tenant_id": self.tenant_id,
+            "org_id": self.org_id,
+            "team_id": self.team_id,
+            "app_id": self.app_id,
+            "roles": list(self.roles),
             "audience": self.audience,
             "credential": self.credential.to_dict() if self.credential is not None else None,
         }
+
+
+def resolve_authenticated_tenant_id(
+    caller_context: CallerContext | None,
+    claimed_tenant_id: str | None = None,
+    *,
+    require_explicit: bool = False,
+) -> str:
+    """Derive tenant_id strictly from authenticated CallerContext, rejecting mismatches."""
+    if caller_context is None:
+        if require_explicit:
+            raise IdentitySecurityError("Authenticated caller context is required for tenant scope")
+        return normalize_tenant_id(claimed_tenant_id)
+    auth_tenant = normalize_tenant_id(caller_context.tenant_id)
+    if require_explicit and not caller_context.authenticated:
+        raise IdentitySecurityError("Unauthenticated caller cannot establish tenant scope")
+    if claimed_tenant_id is not None:
+        clean_claimed = normalize_tenant_id(claimed_tenant_id)
+        if clean_claimed != auth_tenant and not caller_context.is_platform_admin:
+            raise IdentitySecurityError(
+                f"Cross-tenant access denied: caller bound to tenant '{auth_tenant}' "
+                f"cannot access tenant '{clean_claimed}'"
+            )
+        return clean_claimed
+    return auth_tenant
 
 
 def make_local_caller_context(
     principal_id: str = "local_operator",
     *,
     session_id: str | None = None,
+    tenant_id: str = DEFAULT_TENANT_ID,
 ) -> CallerContext:
     """Create local-development caller context for in-process SDK execution."""
+    clean_tenant = normalize_tenant_id(tenant_id)
     return CallerContext(
         principal_type=PrincipalType.LOCAL_PROCESS,
         principal_id=principal_id,
@@ -1558,6 +1826,7 @@ def make_local_caller_context(
         authenticated_principal_id=principal_id,
         initiating_principal_id=principal_id,
         session_id=session_id,
+        tenant_id=clean_tenant,
         credential=CredentialMetadata(
             auth_method="local_process",
             issuer="local_boundary",
@@ -1595,6 +1864,11 @@ def issue_signed_principal_token(
     delegated_by: str | None = None,
     delegation_grant_id: str | None = None,
     initiating_principal_id: str | None = None,
+    tenant_id: str = DEFAULT_TENANT_ID,
+    org_id: str | None = None,
+    team_id: str | None = None,
+    app_id: str | None = None,
+    roles: tuple[str, ...] | list[str] = (),
     privkey_pem: bytes | None = None,
     hmac_secret: bytes | None = None,
 ) -> str:
@@ -1631,6 +1905,11 @@ def issue_signed_principal_token(
         "delegated_by": delegated_by,
         "delegation_grant_id": delegation_grant_id,
         "initiating_principal_id": initiating_principal_id or clean_pid,
+        "tenant_id": normalize_tenant_id(tenant_id),
+        "org_id": org_id,
+        "team_id": team_id,
+        "app_id": app_id,
+        "roles": [str(r).strip().lower() for r in roles if str(r).strip()],
         "issued_at": now,
         "expires_at": now + float(ttl_seconds),
     }
@@ -1766,6 +2045,11 @@ def verify_signed_principal_token(
             else principal_id
         ),
         session_id=sess_id,
+        tenant_id=normalize_tenant_id(payload.get("tenant_id")),
+        org_id=str(payload["org_id"]) if payload.get("org_id") else None,
+        team_id=str(payload["team_id"]) if payload.get("team_id") else None,
+        app_id=str(payload["app_id"]) if payload.get("app_id") else None,
+        roles=tuple(str(r).strip().lower() for r in payload.get("roles", ()) if str(r).strip()),
     )
     ctx.validate_lifecycle(
         revocation_registry=revocation_registry,
@@ -1892,6 +2176,8 @@ class CertificatePrincipalBinding:
     trust_domain: str = "mtls"
     revoked: bool = False
     expires_at: float | None = None
+    tenant_id: str = DEFAULT_TENANT_ID
+    org_id: str | None = None
 
 
 class MTLSPrincipalRegistry:
@@ -2257,6 +2543,13 @@ def resolve_http_caller_context(
                 authenticated_principal_id=cert_binding.principal_id,
                 delegation_grant=ctx.delegation_grant,
                 audience=ctx.audience,
+                credential=ctx.credential,
+                initiating_principal_id=ctx.initiating_principal_id,
+                session_id=ctx.session_id,
+                tenant_id=cert_binding.tenant_id,
+                org_id=cert_binding.org_id or ctx.org_id,
+                team_id=ctx.team_id,
+                app_id=ctx.app_id,
             )
         return ctx
 
@@ -2398,6 +2691,15 @@ def resolve_http_caller_context(
                         allowed_agents=allowed_tuple,
                         delegated_by=cfg_delegated_by,
                         authenticated_principal_id=p_id,
+                        tenant_id=normalize_tenant_id(mapped.get("tenant_id")),
+                        org_id=str(mapped["org_id"]) if mapped.get("org_id") else None,
+                        team_id=str(mapped["team_id"]) if mapped.get("team_id") else None,
+                        app_id=str(mapped["app_id"]) if mapped.get("app_id") else None,
+                        roles=tuple(
+                            str(r).strip().lower()
+                            for r in mapped.get("roles", ())
+                            if str(r).strip()
+                        ),
                     )
                 else:
                     raise IdentitySecurityError("Invalid token principal mapping configuration")
@@ -2701,3 +3003,129 @@ def resolve_http_caller_context(
         claimed_identity=client_identity or None,
         authenticated_principal_id=None,
     )
+
+
+def verify_oidc_jwt_rs256(
+    token: str,
+    *,
+    rsa_pubkey_pem: bytes,
+    expected_issuer: str,
+    expected_audience: str,
+    tenant_claim: str = "tenant_id",
+    roles_claim: str = "roles",
+    principal_type: PrincipalType = PrincipalType.HUMAN_OPERATOR,
+    revocation_registry: CredentialRevocationRegistry | None = None,
+    at_time: float | None = None,
+    clock_skew_seconds: float = 30.0,
+) -> CallerContext:
+    """Verify an RS256 OIDC/JWT bearer token offline against a trusted RSA public key PEM.
+
+    Validates cryptographic RS256 signature, issuer, audience, exp/nbf claims,
+    non-reserved subject, tenant binding, and credential revocation.
+    """
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        raise IdentitySecurityError("Malformed JWT: expected 3 segments")
+    try:
+        header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+        claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+        sig = _b64url_decode(parts[2])
+    except Exception as exc:
+        raise IdentitySecurityError(f"Malformed JWT payload: {exc}") from exc
+
+    if not isinstance(header, dict) or header.get("alg") != "RS256":
+        raise IdentitySecurityError(f"Unsupported JWT algorithm: {header.get('alg')!r}")
+    if not isinstance(claims, dict):
+        raise IdentitySecurityError("JWT claims must be a JSON object")
+
+    try:
+        pub = load_pem_public_key(rsa_pubkey_pem)
+    except Exception as exc:
+        raise IdentitySecurityError(f"Failed to load RSA public key: {exc}") from exc
+    if not isinstance(pub, RSAPublicKey):
+        raise IdentitySecurityError("OIDC verification key must be an RSA public key")
+
+    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+    try:
+        pub.verify(sig, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    except InvalidSignature as exc:
+        raise IdentitySecurityError("OIDC JWT signature invalid") from exc
+
+    now = at_time if at_time is not None else time.time()
+    iss = str(claims.get("iss", "")).strip()
+    if not iss or iss != expected_issuer.strip():
+        raise IdentitySecurityError(
+            f"OIDC issuer mismatch: expected '{expected_issuer}', got '{iss}'"
+        )
+
+    aud = claims.get("aud")
+    aud_ok = (isinstance(aud, str) and aud == expected_audience) or (
+        isinstance(aud, list) and expected_audience in aud
+    )
+    if not aud_ok:
+        raise IdentitySecurityError(
+            f"OIDC audience mismatch: expected '{expected_audience}', got '{aud}'"
+        )
+
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or now > float(exp) + clock_skew_seconds:
+        raise IdentitySecurityError("OIDC JWT is expired or missing numeric exp")
+
+    nbf = claims.get("nbf")
+    if nbf is not None and (
+        not isinstance(nbf, (int, float)) or now + clock_skew_seconds < float(nbf)
+    ):
+        raise IdentitySecurityError("OIDC JWT is not yet valid (nbf)")
+
+    sub = str(claims.get("sub", "")).strip()
+    if not sub or sub.lower() in _RESERVED_SYSTEM_IDENTIFIERS:
+        raise IdentitySecurityError("Invalid or reserved OIDC subject")
+
+    raw_tenant = claims.get(tenant_claim)
+    tenant_id = normalize_tenant_id(str(raw_tenant) if raw_tenant is not None else None)
+    raw_roles = claims.get(roles_claim) or ()
+    roles_tuple = (
+        tuple(str(r).strip().lower() for r in raw_roles if str(r).strip())
+        if isinstance(raw_roles, (list, tuple))
+        else ()
+    )
+    raw_scopes = claims.get("scope")
+    if isinstance(raw_scopes, str):
+        scopes_tuple = tuple(s for s in raw_scopes.split() if s)
+    elif isinstance(claims.get("scopes"), (list, tuple)):
+        scopes_tuple = tuple(str(s) for s in claims["scopes"] if str(s))
+    else:
+        scopes_tuple = ()
+
+    jti = str(claims.get("jti") or f"oidc:{sub}:{int(exp)}")
+    iat = float(claims["iat"]) if isinstance(claims.get("iat"), (int, float)) else now
+    cred = CredentialMetadata(
+        auth_method="oidc_jwt_rs256",
+        issuer=iss,
+        credential_id=jti,
+        issued_at=iat,
+        expires_at=float(exp),
+        assurance_level=AuthAssuranceLevel.SIGNED_TOKEN,
+        is_local_dev=False,
+    )
+    ctx = CallerContext(
+        principal_type=principal_type,
+        principal_id=sub,
+        authenticated=True,
+        trust_domain=f"oidc:{iss}",
+        scopes=scopes_tuple,
+        allowed_agents=(sub,) if principal_type == PrincipalType.AUTHENTICATED_AGENT else ("*",),
+        authenticated_principal_id=sub,
+        audience=expected_audience,
+        credential=cred,
+        initiating_principal_id=sub,
+        tenant_id=tenant_id,
+        roles=roles_tuple,
+    )
+    ctx.validate_lifecycle(
+        revocation_registry=revocation_registry,
+        at_time=now,
+        allow_local_dev=False,
+        expected_issuer=expected_issuer,
+    )
+    return ctx

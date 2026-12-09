@@ -112,6 +112,7 @@ class ReceiptRecord:
     provenance_digest: str | None = None
     taint_level: str | None = None
     claimed_identity: str | None = None
+    tenant_id: str = "default"
 
     @property
     def identity_evidence_classification(self) -> str:
@@ -169,11 +170,17 @@ class ReceiptRecord:
             if v is not None:
                 d[k] = v
         d["identity_evidence_classification"] = self.identity_evidence_classification
+        if self.tenant_id != "default":
+            d["tenant_id"] = self.tenant_id
         return d
 
 
-PendingApprovalStatus = Literal["pending", "approved", "rejected", "expired", "consumed"]
-_VALID_PENDING_STATUSES = frozenset({"pending", "approved", "rejected", "expired", "consumed"})
+PendingApprovalStatus = Literal[
+    "pending", "approved", "rejected", "expired", "consumed", "revoked"
+]
+_VALID_PENDING_STATUSES = frozenset(
+    {"pending", "approved", "rejected", "expired", "consumed", "revoked"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +200,9 @@ class PendingApprovalRecord:
     resolution_ts: str | None = None
     approver_id: str | None = None
     approval_context_hash: str | None = None
+    tenant_id: str = "default"
+    required_approvals: int = 1
+    requester_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -211,6 +221,9 @@ class PendingApprovalRecord:
             "status": self.status,
             "resolution_ts": self.resolution_ts,
             "approver_id": self.approver_id,
+            "tenant_id": self.tenant_id,
+            "required_approvals": self.required_approvals,
+            "requester_id": self.requester_id,
         }
 
 
@@ -226,6 +239,7 @@ class SessionRecord:
     expires_at: float
     status: str
     metadata: dict[str, Any]
+    tenant_id: str = "default"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -238,6 +252,7 @@ class SessionRecord:
             "expires_in_seconds": max(0.0, round(self.expires_at - time.time(), 1)),
             "status": self.status,
             "metadata": dict(self.metadata),
+            "tenant_id": self.tenant_id,
         }
 
 
@@ -277,6 +292,7 @@ def _compute_entry_hash(
     provenance_digest: str | None = None,
     taint_level: str | None = None,
     claimed_identity: str | None = None,
+    tenant_id: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "seq": seq,
@@ -311,6 +327,8 @@ def _compute_entry_hash(
     ):
         if v is not None:
             payload[k] = v
+    if tenant_id is not None and tenant_id != "default":
+        payload["tenant_id"] = tenant_id
     return hash_canonical(payload)
 
 
@@ -350,6 +368,7 @@ def _row_to_receipt_record(row: tuple[Any, ...]) -> ReceiptRecord:
         provenance_digest=_opt_str(24),
         taint_level=_opt_str(25),
         claimed_identity=_opt_str(26),
+        tenant_id=_opt_str(27) or "default",
     )
 
 
@@ -359,7 +378,7 @@ _RECEIPT_SELECT_COLS = (
     "shadow, status, result_hash, error, ts, prev_hash, entry_hash, "
     "evidence_status, initiating_principal_id, effective_principal_id, "
     "delegating_principal_id, delegation_grant_id, auth_method, auth_assurance, "
-    "provenance_digest, taint_level, claimed_identity"
+    "provenance_digest, taint_level, claimed_identity, tenant_id"
 )
 
 
@@ -471,11 +490,15 @@ class ReceiptStore:
                     ts TEXT NOT NULL,
                     expires_at REAL NOT NULL,
                     status TEXT NOT NULL CHECK (
-                        status IN ('pending', 'approved', 'rejected', 'expired', 'consumed')
+                        status IN (
+                            'pending', 'approved', 'rejected', 'expired', 'consumed', 'revoked'
+                        )
                     ),
                     resolution_ts TEXT,
                     approver_id TEXT,
-                    approval_context_hash TEXT
+                    approval_context_hash TEXT,
+                    required_approvals INTEGER NOT NULL DEFAULT 1,
+                    requester_id TEXT
                 );
                 """
             )
@@ -483,6 +506,13 @@ class ReceiptStore:
                 conn.execute("ALTER TABLE pending_approvals ADD COLUMN approver_id TEXT;")
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("ALTER TABLE pending_approvals ADD COLUMN approval_context_hash TEXT;")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(
+                    "ALTER TABLE pending_approvals "
+                    "ADD COLUMN required_approvals INTEGER NOT NULL DEFAULT 1;"
+                )
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("ALTER TABLE pending_approvals ADD COLUMN requester_id TEXT;")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_approvals(status);"
             )
@@ -976,6 +1006,156 @@ class ReceiptStore:
                 "CREATE INDEX IF NOT EXISTS idx_idempotency_expires "
                 "ON idempotency_records(expires_at);"
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tenants (
+                    tenant_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    org_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active', 'suspended', 'retired')),
+                    created_at TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}'
+                );
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO tenants (
+                    tenant_id, display_name, org_id, status, created_at, created_by
+                ) VALUES ('default', 'Default Tenant', NULL, 'active', ?, 'system:init');
+                """,
+                (utc_now_iso(),),
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS role_assignments (
+                    assignment_id TEXT PRIMARY KEY,
+                    principal_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    granted_by TEXT NOT NULL,
+                    granted_at TEXT NOT NULL,
+                    expires_at REAL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    revoked_at TEXT,
+                    revoked_by TEXT,
+                    reason TEXT
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_role_assignments_principal "
+                "ON role_assignments(principal_id, tenant_id, revoked);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_audit_events (
+                    event_id TEXT PRIMARY KEY,
+                    ts TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    actor_principal_id TEXT NOT NULL,
+                    actor_principal_type TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}'
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_admin_audit_tenant_ts "
+                "ON admin_audit_events(tenant_id, ts);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approval_decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    crossing_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    approver_id TEXT NOT NULL,
+                    decision TEXT NOT NULL CHECK (decision IN ('approve', 'reject', 'revoke')),
+                    reason TEXT,
+                    approval_context_hash TEXT,
+                    ts TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_approval_decisions_crossing "
+                "ON approval_decisions(crossing_id, tenant_id);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_versions (
+                    version_id TEXT PRIMARY KEY,
+                    policy_id TEXT NOT NULL,
+                    version_num INTEGER NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    scope_level TEXT NOT NULL DEFAULT 'tenant',
+                    scope_target TEXT NOT NULL DEFAULT '*',
+                    yaml_text TEXT NOT NULL,
+                    content_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (
+                        status IN (
+                            'draft', 'validated', 'pending_approval', 'approved',
+                            'active', 'retired', 'rolled_back', 'unsafe'
+                        )
+                    ),
+                    created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    approved_by TEXT,
+                    approved_at TEXT,
+                    activated_by TEXT,
+                    activated_at TEXT,
+                    retired_at TEXT,
+                    reason TEXT
+                );
+                """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_versions_unique "
+                "ON policy_versions(tenant_id, policy_id, version_num);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_policy_versions_active "
+                "ON policy_versions(tenant_id, scope_level, scope_target, status);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS retention_policies (
+                    tenant_id TEXT PRIMARY KEY,
+                    min_retention_days INTEGER NOT NULL DEFAULT 90,
+                    legal_hold INTEGER NOT NULL DEFAULT 0,
+                    updated_by TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            for tbl in (
+                "receipts",
+                "pending_approvals",
+                "action_lifecycle",
+                "sessions",
+                "delegation_grants",
+                "resource_leases",
+                "task_handoffs",
+                "observations",
+                "evidence_records",
+                "causal_links",
+                "execution_claims",
+                "idempotency_records",
+            ):
+                t_cols = {row[1] for row in conn.execute(f"PRAGMA table_info({tbl});").fetchall()}
+                if "tenant_id" not in t_cols:
+                    conn.execute(
+                        f"ALTER TABLE {tbl} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default';"
+                    )
+                conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_{tbl}_tenant ON {tbl}(tenant_id);"
+                )
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to initialize receipt store: {exc}") from exc
         finally:
@@ -1010,8 +1190,10 @@ class ReceiptStore:
         provenance_digest: str | None = None,
         taint_level: str | None = None,
         claimed_identity: str | None = None,
+        tenant_id: str = "default",
     ) -> ReceiptRecord:
         stamp = ts or utc_now_iso()
+        eff_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else "default"
         risk_json = canonicalize_json(list(risk_tags))
         conn = self._connect()
         try:
@@ -1062,6 +1244,7 @@ class ReceiptStore:
                 provenance_digest=provenance_digest,
                 taint_level=taint_level,
                 claimed_identity=claimed_identity,
+                tenant_id=eff_tenant,
             )
 
             conn.execute(
@@ -1072,9 +1255,9 @@ class ReceiptStore:
                     shadow, status, result_hash, error, ts, prev_hash, entry_hash,
                     evidence_status, initiating_principal_id, effective_principal_id,
                     delegating_principal_id, delegation_grant_id, auth_method, auth_assurance,
-                    provenance_digest, taint_level, claimed_identity
+                    provenance_digest, taint_level, claimed_identity, tenant_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                          ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     next_seq,
@@ -1104,6 +1287,7 @@ class ReceiptStore:
                     provenance_digest,
                     taint_level,
                     claimed_identity,
+                    eff_tenant,
                 ),
             )
             if envelope is not None:
@@ -1177,6 +1361,7 @@ class ReceiptStore:
             provenance_digest=provenance_digest,
             taint_level=taint_level,
             claimed_identity=claimed_identity,
+            tenant_id=eff_tenant,
         )
 
     def record_decision(
@@ -1220,6 +1405,7 @@ class ReceiptStore:
             provenance_digest=provenance_digest,
             taint_level=taint_level,
             claimed_identity=claimed_identity,
+            tenant_id=envelope.tenant_id,
         )
 
     def get_envelope(
@@ -1289,6 +1475,7 @@ class ReceiptStore:
         provenance_digest: str | None = None,
         taint_level: str | None = None,
         claimed_identity: str | None = None,
+        tenant_id: str = "default",
     ) -> ReceiptRecord:
         """Append an immutable outcome record (success, failure, unknown, or blocked)."""
         if status not in _VALID_OUTCOMES:
@@ -1336,6 +1523,7 @@ class ReceiptStore:
             provenance_digest=provenance_digest,
             taint_level=taint_level,
             claimed_identity=claimed_identity,
+            tenant_id=tenant_id,
         )
 
     def save_delegation_grant(self, grant: Any) -> None:
@@ -1820,7 +2008,7 @@ class ReceiptStore:
                     INSERT OR REPLACE INTO receipts
                         ({_RECEIPT_SELECT_COLS})
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                              ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,  # noqa: S608
                     rows,
                 )
@@ -1876,8 +2064,13 @@ class ReceiptStore:
         decision: Decision,
         ttl_seconds: float = 300.0,
         approval_context_hash: str | None = None,
+        tenant_id: str | None = None,
+        required_approvals: int = 1,
+        requester_id: str | None = None,
     ) -> PendingApprovalRecord:
         """Persist a pending approval in SQLite WAL surviving process restarts."""
+        eff_tenant = (tenant_id or envelope.tenant_id or "default").strip() or "default"
+        req_approvals = max(1, int(required_approvals))
         now = time.time()
         expires_at = now + ttl_seconds
         risk_json = canonicalize_json(list(decision.risk_tags))
@@ -1885,6 +2078,7 @@ class ReceiptStore:
         approval_ctx_hash = approval_context_hash or compute_approval_context_hash(
             envelope=envelope,
             policy_version=decision.policy_version,
+            tenant_id=eff_tenant,
         )
         conn = self._connect()
         try:
@@ -1894,8 +2088,9 @@ class ReceiptStore:
                 INSERT OR REPLACE INTO pending_approvals (
                     crossing_id, session_id, canonical_hash, tool, verb,
                     resource, risk_tags_json, reason, params_json, ts,
-                    expires_at, status, resolution_ts, approval_context_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?);
+                    expires_at, status, resolution_ts, approval_context_hash,
+                    tenant_id, required_approvals, requester_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, ?);
                 """,
                 (
                     envelope.crossing_id,
@@ -1910,6 +2105,9 @@ class ReceiptStore:
                     envelope.ts,
                     expires_at,
                     approval_ctx_hash,
+                    eff_tenant,
+                    req_approvals,
+                    requester_id,
                 ),
             )
             conn.execute("COMMIT;")
@@ -1935,6 +2133,9 @@ class ReceiptStore:
             status="pending",
             resolution_ts=None,
             approval_context_hash=approval_ctx_hash,
+            tenant_id=eff_tenant,
+            required_approvals=req_approvals,
+            requester_id=requester_id,
         )
 
     def cleanup_expired_approvals(self) -> int:
@@ -1967,27 +2168,37 @@ class ReceiptStore:
         *,
         status: str | None = "pending",
         limit: int = 100,
+        tenant_id: str | None = None,
     ) -> list[PendingApprovalRecord]:
         """List pending approvals matching status, ordered by expiration."""
         self.cleanup_expired_approvals()
         conn = self._connect()
         try:
-            if status is not None:
+            _cols = (
+                "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
+                "resource, risk_tags_json, reason, params_json, ts, expires_at, "
+                "status, resolution_ts, approver_id, approval_context_hash, tenant_id, "
+                "required_approvals, requester_id "
+                "FROM pending_approvals "
+            )
+            if status is not None and tenant_id is not None:
                 cur = conn.execute(
-                    "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
-                    "resource, risk_tags_json, reason, params_json, ts, expires_at, "
-                    "status, resolution_ts, approver_id, approval_context_hash "
-                    "FROM pending_approvals "
-                    "WHERE status = ? ORDER BY expires_at ASC LIMIT ?;",
+                    _cols + "WHERE status = ? AND tenant_id = ? ORDER BY expires_at ASC LIMIT ?;",
+                    (status, tenant_id, limit),
+                )
+            elif status is not None:
+                cur = conn.execute(
+                    _cols + "WHERE status = ? ORDER BY expires_at ASC LIMIT ?;",
                     (status, limit),
+                )
+            elif tenant_id is not None:
+                cur = conn.execute(
+                    _cols + "WHERE tenant_id = ? ORDER BY ts DESC LIMIT ?;",
+                    (tenant_id, limit),
                 )
             else:
                 cur = conn.execute(
-                    "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
-                    "resource, risk_tags_json, reason, params_json, ts, expires_at, "
-                    "status, resolution_ts, approver_id, approval_context_hash "
-                    "FROM pending_approvals "
-                    "ORDER BY ts DESC LIMIT ?;",
+                    _cols + "ORDER BY ts DESC LIMIT ?;",
                     (limit,),
                 )
             rows = cur.fetchall()
@@ -2019,23 +2230,37 @@ class ReceiptStore:
                     approval_context_hash=(
                         str(r[14]) if len(r) > 14 and r[14] is not None else None
                     ),
+                    tenant_id=str(r[15]) if len(r) > 15 and r[15] is not None else "default",
+                    required_approvals=int(r[16]) if len(r) > 16 and r[16] is not None else 1,
+                    requester_id=str(r[17]) if len(r) > 17 and r[17] is not None else None,
                 )
             )
         return out
 
-    def get_pending_approval(self, crossing_id: str) -> PendingApprovalRecord | None:
-        """Fetch pending approval record by crossing_id."""
+    def get_pending_approval(
+        self, crossing_id: str, *, tenant_id: str | None = None
+    ) -> PendingApprovalRecord | None:
+        """Fetch pending approval record by crossing_id (optionally tenant-scoped)."""
         self.cleanup_expired_approvals()
         conn = self._connect()
         try:
-            cur = conn.execute(
+            _cols = (
                 "SELECT crossing_id, session_id, canonical_hash, tool, verb, "
                 "resource, risk_tags_json, reason, params_json, ts, expires_at, "
-                "status, resolution_ts, approver_id, approval_context_hash "
+                "status, resolution_ts, approver_id, approval_context_hash, tenant_id, "
+                "required_approvals, requester_id "
                 "FROM pending_approvals "
-                "WHERE crossing_id = ?;",
-                (crossing_id,),
             )
+            if tenant_id is not None:
+                cur = conn.execute(
+                    _cols + "WHERE crossing_id = ? AND tenant_id = ?;",
+                    (crossing_id, tenant_id),
+                )
+            else:
+                cur = conn.execute(
+                    _cols + "WHERE crossing_id = ?;",
+                    (crossing_id,),
+                )
             r = cur.fetchone()
             if r is None:
                 return None
@@ -2059,6 +2284,9 @@ class ReceiptStore:
                 approval_context_hash=(
                     str(r[14]) if len(r) > 14 and r[14] is not None else None
                 ),
+                tenant_id=str(r[15]) if len(r) > 15 and r[15] is not None else "default",
+                required_approvals=int(r[16]) if len(r) > 16 and r[16] is not None else 1,
+                requester_id=str(r[17]) if len(r) > 17 and r[17] is not None else None,
             )
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to get pending approval: {exc}") from exc
@@ -2071,23 +2299,80 @@ class ReceiptStore:
         *,
         approved: bool,
         approver_id: str | None = None,
+        tenant_id: str | None = None,
+        reason: str | None = None,
     ) -> PendingApprovalRecord | None:
-        """Resolve a pending approval to approved or rejected (single-use)."""
+        """Resolve a pending approval (with optional multi-approver quorum) and record history."""
         self.cleanup_expired_approvals()
-        new_status = "approved" if approved else "rejected"
         now = time.time()
         now_iso = utc_now_iso()
+        eff_approver = (approver_id or "operator").strip()
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            cur = conn.execute(
-                "UPDATE pending_approvals SET status = ?, resolution_ts = ?, approver_id = ? "
-                "WHERE crossing_id = ? AND status = 'pending' AND expires_at > ?;",
-                (new_status, now_iso, approver_id, crossing_id, now),
-            )
-            if cur.rowcount == 0:
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT tenant_id, required_approvals, approval_context_hash "
+                    "FROM pending_approvals "
+                    "WHERE crossing_id = ? AND tenant_id = ? "
+                    "AND status = 'pending' AND expires_at > ?;",
+                    (crossing_id, tenant_id, now),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT tenant_id, required_approvals, approval_context_hash "
+                    "FROM pending_approvals "
+                    "WHERE crossing_id = ? AND status = 'pending' AND expires_at > ?;",
+                    (crossing_id, now),
+                ).fetchone()
+            if row is None:
                 conn.execute("ROLLBACK;")
                 return None
+
+            rec_tenant = str(row[0] or "default")
+            req_approvals = max(1, int(row[1] or 1))
+            ctx_hash = str(row[2]) if row[2] is not None else None
+            decision_val = "approve" if approved else "reject"
+            dec_id = f"apdec_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                """
+                INSERT INTO approval_decisions (
+                    decision_id, crossing_id, tenant_id, approver_id,
+                    decision, reason, approval_context_hash, ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    dec_id,
+                    crossing_id,
+                    rec_tenant,
+                    eff_approver,
+                    decision_val,
+                    reason,
+                    ctx_hash,
+                    now_iso,
+                ),
+            )
+
+            if not approved:
+                conn.execute(
+                    "UPDATE pending_approvals SET status = 'rejected', "
+                    "resolution_ts = ?, approver_id = ? WHERE crossing_id = ?;",
+                    (now_iso, eff_approver, crossing_id),
+                )
+            else:
+                distinct_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT lower(approver_id)) FROM approval_decisions "
+                        "WHERE crossing_id = ? AND decision = 'approve';",
+                        (crossing_id,),
+                    ).fetchone()[0]
+                )
+                if distinct_cnt >= req_approvals:
+                    conn.execute(
+                        "UPDATE pending_approvals SET status = 'approved', "
+                        "resolution_ts = ?, approver_id = ? WHERE crossing_id = ?;",
+                        (now_iso, eff_approver, crossing_id),
+                    )
             conn.execute("COMMIT;")
         except sqlite3.Error as exc:
             with contextlib.suppress(sqlite3.Error):
@@ -2096,7 +2381,121 @@ class ReceiptStore:
         finally:
             conn.close()
 
-        return self.get_pending_approval(crossing_id)
+        return self.get_pending_approval(crossing_id, tenant_id=tenant_id)
+
+    def revoke_pending_approval(
+        self,
+        crossing_id: str,
+        *,
+        revoked_by: str,
+        reason: str | None = None,
+        tenant_id: str | None = None,
+    ) -> PendingApprovalRecord | None:
+        """Revoke a pending or approved (unconsumed) approval before execution."""
+        now_iso = utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT tenant_id, approval_context_hash FROM pending_approvals "
+                    "WHERE crossing_id = ? AND tenant_id = ? "
+                    "AND status IN ('pending', 'approved');",
+                    (crossing_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT tenant_id, approval_context_hash FROM pending_approvals "
+                    "WHERE crossing_id = ? AND status IN ('pending', 'approved');",
+                    (crossing_id,),
+                ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                return None
+
+            rec_tenant = str(row[0] or "default")
+            ctx_hash = str(row[1]) if row[1] is not None else None
+            try:
+                conn.execute(
+                    "UPDATE pending_approvals SET status = 'revoked', "
+                    "resolution_ts = ?, approver_id = ? WHERE crossing_id = ?;",
+                    (now_iso, revoked_by, crossing_id),
+                )
+            except sqlite3.IntegrityError:
+                # Backwards compatibility for pre-Phase 6 CHECK constraints
+                conn.execute(
+                    "UPDATE pending_approvals SET status = 'rejected', "
+                    "resolution_ts = ?, approver_id = ? WHERE crossing_id = ?;",
+                    (now_iso, revoked_by, crossing_id),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO approval_decisions (
+                    decision_id, crossing_id, tenant_id, approver_id,
+                    decision, reason, approval_context_hash, ts
+                ) VALUES (?, ?, ?, ?, 'revoke', ?, ?, ?);
+                """,
+                (
+                    f"apdec_{uuid.uuid4().hex[:16]}",
+                    crossing_id,
+                    rec_tenant,
+                    revoked_by,
+                    reason or "revoked",
+                    ctx_hash,
+                    now_iso,
+                ),
+            )
+            conn.execute("COMMIT;")
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to revoke approval: {exc}") from exc
+        finally:
+            conn.close()
+
+        return self.get_pending_approval(crossing_id, tenant_id=tenant_id)
+
+    def list_approval_decisions(
+        self,
+        crossing_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List all approval/rejection/revocation decisions for a crossing."""
+        conn = self._connect()
+        try:
+            _cols = (
+                "SELECT decision_id, crossing_id, tenant_id, approver_id, "
+                "decision, reason, approval_context_hash, ts FROM approval_decisions "
+            )
+            if tenant_id is not None:
+                rows = conn.execute(
+                    _cols + "WHERE crossing_id = ? AND tenant_id = ? ORDER BY ts ASC;",
+                    (crossing_id, tenant_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    _cols + "WHERE crossing_id = ? ORDER BY ts ASC;",
+                    (crossing_id,),
+                ).fetchall()
+            return [
+                {
+                    "decision_id": str(r[0]),
+                    "crossing_id": str(r[1]),
+                    "tenant_id": str(r[2]),
+                    "approver_id": str(r[3]),
+                    "decision": str(r[4]),
+                    "reason": str(r[5]) if r[5] is not None else None,
+                    "approval_context_hash": str(r[6]) if r[6] is not None else None,
+                    "ts": str(r[7]),
+                }
+                for r in rows
+            ]
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to list approval decisions: {exc}") from exc
+        finally:
+            conn.close()
 
     def mark_approval_consumed(self, crossing_id: str) -> bool:
         """Mark an approved crossing as consumed after execution."""
@@ -2118,7 +2517,9 @@ class ReceiptStore:
         finally:
             conn.close()
 
-    def claim_approval_for_execution(self, crossing_id: str) -> bool:
+    def claim_approval_for_execution(
+        self, crossing_id: str, *, tenant_id: str | None = None
+    ) -> bool:
         """Atomically transition an approved crossing to 'consumed' before execution dispatch.
 
         Returns True if the approval was valid ('approved' and unexpired) and successfully claimed.
@@ -2129,11 +2530,19 @@ class ReceiptStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            cur = conn.execute(
-                "UPDATE pending_approvals SET status = 'consumed' "
-                "WHERE crossing_id = ? AND status = 'approved' AND expires_at > ?;",
-                (crossing_id, now),
-            )
+            if tenant_id is not None:
+                cur = conn.execute(
+                    "UPDATE pending_approvals SET status = 'consumed' "
+                    "WHERE crossing_id = ? AND tenant_id = ? "
+                    "AND status = 'approved' AND expires_at > ?;",
+                    (crossing_id, tenant_id, now),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE pending_approvals SET status = 'consumed' "
+                    "WHERE crossing_id = ? AND status = 'approved' AND expires_at > ?;",
+                    (crossing_id, now),
+                )
             claimed = cur.rowcount > 0
             conn.execute("COMMIT;")
             return claimed
@@ -2155,12 +2564,17 @@ class ReceiptStore:
         session_id: str | None = None,
         record_type: str | None = None,
         search: str | None = None,
+        tenant_id: str | None = None,
     ) -> tuple[list[ReceiptRecord], int]:
         """Query bounded receipts with optional filters and total count."""
         limit = max(1, min(limit, 500))
         offset = max(0, offset)
         where_clauses: list[str] = []
         params: list[Any] = []
+
+        if tenant_id is not None:
+            where_clauses.append("r.tenant_id = ?")
+            params.append(tenant_id)
 
         if record_type:
             where_clauses.append("r.record_type = ?")
@@ -2191,10 +2605,12 @@ class ReceiptStore:
 
         count_sql = f"SELECT COUNT(*) {from_sql}{where_sql};"
         select_sql = (
-            f"SELECT r.seq, r.record_type, r.crossing_id, r.session_id, r.canonical_hash, "
-            f"r.policy_version, r.verdict, r.rule_id, r.reason, r.risk_tags_json, "
-            f"r.shadow, r.status, r.result_hash, r.error, r.ts, r.prev_hash, r.entry_hash, "
-            f"r.evidence_status "
+            "SELECT r.seq, r.record_type, r.crossing_id, r.session_id, r.canonical_hash, "
+            "r.policy_version, r.verdict, r.rule_id, r.reason, r.risk_tags_json, "
+            "r.shadow, r.status, r.result_hash, r.error, r.ts, r.prev_hash, r.entry_hash, "
+            "r.evidence_status, r.initiating_principal_id, r.effective_principal_id, "
+            "r.delegating_principal_id, r.delegation_grant_id, r.auth_method, r.auth_assurance, "
+            "r.provenance_digest, r.taint_level, r.claimed_identity, r.tenant_id "
             f"{from_sql}{where_sql} ORDER BY r.seq DESC LIMIT ? OFFSET ?;"
         )
 
@@ -3389,8 +3805,10 @@ class ReceiptStore:
         policy_version: str = "1",
         ttl_seconds: float = 3600.0,
         metadata: dict[str, Any] | None = None,
+        tenant_id: str = "default",
     ) -> SessionRecord:
         """Create and persist a server-issued session bound to an authenticated principal."""
+        eff_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else "default"
         now = time.time()
         expires_at = now + ttl_seconds
         meta = metadata or {}
@@ -3405,10 +3823,19 @@ class ReceiptStore:
                 """
                 INSERT INTO sessions (
                     session_id, principal_id, trust_domain, policy_version,
-                    created_at, expires_at, status, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?);
+                    created_at, expires_at, status, metadata_json, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?);
                 """,
-                (clean_sid, clean_pid, trust_domain, policy_version, now, expires_at, meta_json),
+                (
+                    clean_sid,
+                    clean_pid,
+                    trust_domain,
+                    policy_version,
+                    now,
+                    expires_at,
+                    meta_json,
+                    eff_tenant,
+                ),
             )
             conn.execute("COMMIT;")
             return SessionRecord(
@@ -3420,6 +3847,7 @@ class ReceiptStore:
                 expires_at=expires_at,
                 status="active",
                 metadata=meta,
+                tenant_id=eff_tenant,
             )
         except sqlite3.IntegrityError as exc:
             with contextlib.suppress(sqlite3.Error):
@@ -3432,20 +3860,33 @@ class ReceiptStore:
         finally:
             conn.close()
 
-    def get_session(self, session_id: str) -> SessionRecord | None:
-        """Fetch session record by session_id, evaluating expiration lazily."""
+    def get_session(
+        self, session_id: str, *, tenant_id: str | None = None
+    ) -> SessionRecord | None:
+        """Fetch session record by session_id (optionally tenant-scoped), evaluating expiration."""
         clean_sid = session_id.strip()
         conn = self._connect()
         try:
-            row = conn.execute(
-                """
-                SELECT session_id, principal_id, trust_domain, policy_version,
-                       created_at, expires_at, status, metadata_json
-                FROM sessions
-                WHERE session_id = ? LIMIT 1;
-                """,
-                (clean_sid,),
-            ).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT session_id, principal_id, trust_domain, policy_version,
+                           created_at, expires_at, status, metadata_json, tenant_id
+                    FROM sessions
+                    WHERE session_id = ? AND tenant_id = ? LIMIT 1;
+                    """,
+                    (clean_sid, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT session_id, principal_id, trust_domain, policy_version,
+                           created_at, expires_at, status, metadata_json, tenant_id
+                    FROM sessions
+                    WHERE session_id = ? LIMIT 1;
+                    """,
+                    (clean_sid,),
+                ).fetchone()
             if row is None:
                 return None
             status = str(row[6])
@@ -3466,6 +3907,7 @@ class ReceiptStore:
                 expires_at=expires_at,
                 status=status,
                 metadata=json.loads(row[7]),
+                tenant_id=str(row[8]) if len(row) > 8 and row[8] is not None else "default",
             )
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to get session: {exc}") from exc
@@ -3479,12 +3921,16 @@ class ReceiptStore:
         status: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        tenant_id: str | None = None,
     ) -> list[SessionRecord]:
-        """List sessions optionally filtered by principal or status."""
+        """List sessions optionally filtered by principal, status, or tenant."""
         conn = self._connect()
         try:
             clauses = []
             params: list[Any] = []
+            if tenant_id is not None:
+                clauses.append("tenant_id = ?")
+                params.append(tenant_id)
             if principal_id:
                 clauses.append("principal_id = ?")
                 params.append(principal_id.strip())
@@ -3494,7 +3940,7 @@ class ReceiptStore:
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             query = f"""
                 SELECT session_id, principal_id, trust_domain, policy_version,
-                       created_at, expires_at, status, metadata_json
+                       created_at, expires_at, status, metadata_json, tenant_id
                 FROM sessions {where}
                 ORDER BY created_at DESC LIMIT ? OFFSET ?;
             """  # noqa: S608
@@ -3517,6 +3963,7 @@ class ReceiptStore:
                         expires_at=exp,
                         status=st,
                         metadata=json.loads(r[7]),
+                        tenant_id=str(r[8]) if len(r) > 8 and r[8] is not None else "default",
                     )
                 )
             return records
@@ -3525,16 +3972,23 @@ class ReceiptStore:
         finally:
             conn.close()
 
-    def revoke_session(self, session_id: str) -> bool:
-        """Revoke a session immediately."""
+    def revoke_session(self, session_id: str, *, tenant_id: str | None = None) -> bool:
+        """Revoke a session immediately (optionally tenant-scoped)."""
         clean_sid = session_id.strip()
         conn = self._connect()
         try:
-            cur = conn.execute(
-                "UPDATE sessions SET status = 'revoked' "
-                "WHERE session_id = ? AND status = 'active';",
-                (clean_sid,),
-            )
+            if tenant_id is not None:
+                cur = conn.execute(
+                    "UPDATE sessions SET status = 'revoked' "
+                    "WHERE session_id = ? AND tenant_id = ? AND status = 'active';",
+                    (clean_sid, tenant_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE sessions SET status = 'revoked' "
+                    "WHERE session_id = ? AND status = 'active';",
+                    (clean_sid,),
+                )
             return cur.rowcount > 0
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to revoke session: {exc}") from exc
@@ -3612,8 +4066,11 @@ class ReceiptStore:
         self,
         lease: ResourceLease,
         now: float | None = None,
+        *,
+        tenant_id: str = "default",
     ) -> ResourceLease:
         """Atomically acquire a resource lease, rejecting if a conflict exists."""
+        eff_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else "default"
         curr_time = now if now is not None else time.time()
         now_iso = utc_lease_iso(curr_time)
         conn = self._connect()
@@ -3651,8 +4108,8 @@ class ReceiptStore:
                 INSERT INTO resource_leases (
                     lease_id, lease_version, resource, owner_agent_id,
                     session_id, mode, status, acquired_at, expires_at,
-                    metadata_json, lease_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    metadata_json, lease_hash, tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     lease.lease_id,
@@ -3666,6 +4123,7 @@ class ReceiptStore:
                     lease.expires_at,
                     json.dumps(lease.metadata),
                     lease.lease_hash,
+                    eff_tenant,
                 ),
             )
             conn.execute("COMMIT;")
@@ -3683,6 +4141,8 @@ class ReceiptStore:
         self,
         lease_id: str,
         owner_agent_id: str | None = None,
+        *,
+        tenant_id: str | None = None,
     ) -> bool:
         """Release an active lease. Returns True if released, False if not found/unauthorized."""
         if owner_agent_id is None or not str(owner_agent_id).strip():
@@ -3691,10 +4151,17 @@ class ReceiptStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
-            row = conn.execute(
-                "SELECT owner_agent_id, status FROM resource_leases WHERE lease_id = ?;",
-                (lease_id,),
-            ).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    "SELECT owner_agent_id, status FROM resource_leases "
+                    "WHERE lease_id = ? AND tenant_id = ?;",
+                    (lease_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT owner_agent_id, status FROM resource_leases WHERE lease_id = ?;",
+                    (lease_id,),
+                ).fetchone()
             if not row:
                 conn.execute("ROLLBACK;")
                 return False
@@ -3714,20 +4181,34 @@ class ReceiptStore:
         finally:
             conn.close()
 
-    def get_lease(self, lease_id: str) -> ResourceLease | None:
-        """Fetch a resource lease by ID."""
+    def get_lease(
+        self, lease_id: str, *, tenant_id: str | None = None
+    ) -> ResourceLease | None:
+        """Fetch a resource lease by ID (optionally tenant-scoped)."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                """
-                SELECT lease_id, lease_version, resource, owner_agent_id,
-                       session_id, mode, status, acquired_at, expires_at,
-                       metadata_json, lease_hash
-                FROM resource_leases
-                WHERE lease_id = ?;
-                """,
-                (lease_id,),
-            ).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT lease_id, lease_version, resource, owner_agent_id,
+                           session_id, mode, status, acquired_at, expires_at,
+                           metadata_json, lease_hash
+                    FROM resource_leases
+                    WHERE lease_id = ? AND tenant_id = ?;
+                    """,
+                    (lease_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT lease_id, lease_version, resource, owner_agent_id,
+                           session_id, mode, status, acquired_at, expires_at,
+                           metadata_json, lease_hash
+                    FROM resource_leases
+                    WHERE lease_id = ?;
+                    """,
+                    (lease_id,),
+                ).fetchone()
             return self._row_to_lease(row) if row else None
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to get lease: {exc}") from exc
@@ -3742,10 +4223,14 @@ class ReceiptStore:
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        tenant_id: str | None = None,
     ) -> list[ResourceLease]:
         """List resource leases with optional filtering."""
         conditions: list[str] = []
         params: list[Any] = []
+        if tenant_id is not None:
+            conditions.append("tenant_id = ?")
+            params.append(tenant_id)
         if resource is not None:
             conditions.append("resource = ?")
             params.append(resource)
@@ -4374,8 +4859,10 @@ class ReceiptStore:
         idempotency_key: str | None = None,
         initial_state: ActionLifecycleState = "created",
         details: dict[str, Any] | None = None,
+        tenant_id: str = "default",
     ) -> ActionLifecycleRecord:
         """Transactionally initialize the lifecycle state machine for an action."""
+        eff_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else "default"
         now_ts = utc_now_iso()
         details_json = canonicalize_json(details or {})
         conn = self._connect()
@@ -4397,8 +4884,9 @@ class ReceiptStore:
                 """
                 INSERT INTO action_lifecycle (
                     crossing_id, current_state, session_id, principal_id,
-                    canonical_hash, idempotency_key, created_at, updated_at, details_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    canonical_hash, idempotency_key, created_at, updated_at, details_json,
+                    tenant_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     crossing_id,
@@ -4410,6 +4898,7 @@ class ReceiptStore:
                     now_ts,
                     now_ts,
                     details_json,
+                    eff_tenant,
                 ),
             )
             tr_id = f"tr_{uuid.uuid4().hex[:16]}"
@@ -4442,18 +4931,30 @@ class ReceiptStore:
         finally:
             conn.close()
 
-    def get_action_lifecycle(self, crossing_id: str) -> ActionLifecycleRecord | None:
-        """Fetch current action lifecycle record for a crossing."""
+    def get_action_lifecycle(
+        self, crossing_id: str, *, tenant_id: str | None = None
+    ) -> ActionLifecycleRecord | None:
+        """Fetch current action lifecycle record for a crossing (optionally tenant-scoped)."""
         conn = self._connect()
         try:
-            row = conn.execute(
-                """
-                SELECT crossing_id, current_state, session_id, principal_id,
-                       canonical_hash, idempotency_key, created_at, updated_at, details_json
-                FROM action_lifecycle WHERE crossing_id = ?;
-                """,
-                (crossing_id,),
-            ).fetchone()
+            if tenant_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT crossing_id, current_state, session_id, principal_id,
+                           canonical_hash, idempotency_key, created_at, updated_at, details_json
+                    FROM action_lifecycle WHERE crossing_id = ? AND tenant_id = ?;
+                    """,
+                    (crossing_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT crossing_id, current_state, session_id, principal_id,
+                           canonical_hash, idempotency_key, created_at, updated_at, details_json
+                    FROM action_lifecycle WHERE crossing_id = ?;
+                    """,
+                    (crossing_id,),
+                ).fetchone()
             return self._row_to_lifecycle_record(row) if row is not None else None
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to fetch action lifecycle: {exc}") from exc
@@ -4542,20 +5043,35 @@ class ReceiptStore:
         finally:
             conn.close()
 
-    def list_action_transitions(self, crossing_id: str) -> list[ActionTransitionRecord]:
+    def list_action_transitions(
+        self, crossing_id: str, *, tenant_id: str | None = None
+    ) -> list[ActionTransitionRecord]:
         """List all transitions recorded for a crossing in chronological order."""
         conn = self._connect()
         try:
-            rows = conn.execute(
-                """
-                SELECT transition_id, crossing_id, from_state, to_state,
-                       transitioned_at, actor_id, reason
-                FROM action_transitions
-                WHERE crossing_id = ?
-                ORDER BY rowid ASC;
-                """,
-                (crossing_id,),
-            ).fetchall()
+            if tenant_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT t.transition_id, t.crossing_id, t.from_state, t.to_state,
+                           t.transitioned_at, t.actor_id, t.reason
+                    FROM action_transitions t
+                    INNER JOIN action_lifecycle l ON t.crossing_id = l.crossing_id
+                    WHERE t.crossing_id = ? AND l.tenant_id = ?
+                    ORDER BY t.rowid ASC;
+                    """,
+                    (crossing_id, tenant_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT transition_id, crossing_id, from_state, to_state,
+                           transitioned_at, actor_id, reason
+                    FROM action_transitions
+                    WHERE crossing_id = ?
+                    ORDER BY rowid ASC;
+                    """,
+                    (crossing_id,),
+                ).fetchall()
             return [self._row_to_transition_record(r) for r in rows]
         except sqlite3.Error as exc:
             raise ReceiptError(f"Failed to list action transitions: {exc}") from exc
@@ -4836,6 +5352,868 @@ class ReceiptStore:
         finally:
             conn.close()
 
+    # --- Tenant Management ---
+
+    def create_tenant(
+        self,
+        tenant_id: str,
+        *,
+        display_name: str,
+        org_id: str | None = None,
+        created_by: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Create a tenant record in SQLite."""
+        clean_tid = tenant_id.strip()
+        if not clean_tid:
+            raise ReceiptError("tenant_id cannot be empty")
+        now_iso = utc_now_iso()
+        meta_json = canonicalize_json(metadata or {})
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO tenants (
+                    tenant_id, display_name, org_id, status, created_at, created_by, metadata_json
+                ) VALUES (?, ?, ?, 'active', ?, ?, ?);
+                """,
+                (
+                    clean_tid,
+                    display_name.strip() or clean_tid,
+                    org_id,
+                    now_iso,
+                    created_by,
+                    meta_json,
+                ),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "tenant_id": clean_tid,
+                "display_name": display_name.strip() or clean_tid,
+                "org_id": org_id,
+                "status": "active",
+                "created_at": now_iso,
+                "created_by": created_by,
+                "metadata": metadata or {},
+            }
+        except sqlite3.IntegrityError as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Tenant '{clean_tid}' already exists") from exc
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to create tenant: {exc}") from exc
+        finally:
+            conn.close()
+
+    def get_tenant(self, tenant_id: str) -> dict[str, Any] | None:
+        """Fetch a tenant record by tenant_id."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT tenant_id, display_name, org_id, status, "
+                "created_at, created_by, metadata_json "
+                "FROM tenants WHERE tenant_id = ? LIMIT 1;",
+                (tenant_id.strip(),),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "tenant_id": str(row[0]),
+                "display_name": str(row[1]),
+                "org_id": str(row[2]) if row[2] is not None else None,
+                "status": str(row[3]),
+                "created_at": str(row[4]),
+                "created_by": str(row[5]),
+                "metadata": json.loads(str(row[6])) if row[6] else {},
+            }
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to get tenant: {exc}") from exc
+        finally:
+            conn.close()
+
+    def list_tenants(self, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        """List registered tenants."""
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT tenant_id, display_name, org_id, status, "
+                "created_at, created_by, metadata_json "
+                "FROM tenants ORDER BY created_at ASC LIMIT ? OFFSET ?;",
+                (limit, offset),
+            ).fetchall()
+            return [
+                {
+                    "tenant_id": str(r[0]),
+                    "display_name": str(r[1]),
+                    "org_id": str(r[2]) if r[2] is not None else None,
+                    "status": str(r[3]),
+                    "created_at": str(r[4]),
+                    "created_by": str(r[5]),
+                    "metadata": json.loads(str(r[6])) if r[6] else {},
+                }
+                for r in rows
+            ]
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to list tenants: {exc}") from exc
+        finally:
+            conn.close()
+
+    # --- RBAC Role Assignments & Admin Audit Events ---
+
+    def assign_role(
+        self,
+        *,
+        principal_id: str,
+        role: str,
+        tenant_id: str = "default",
+        granted_by: str,
+        expires_at: float | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist an active role assignment for a principal within a tenant."""
+        clean_pid = principal_id.strip()
+        clean_role = role.strip().lower()
+        clean_tenant = tenant_id.strip() or "default"
+        now_iso = utc_now_iso()
+        assignment_id = f"role_{uuid.uuid4().hex[:16]}"
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO role_assignments (
+                    assignment_id, principal_id, role, tenant_id, granted_by,
+                    granted_at, expires_at, revoked, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?);
+                """,
+                (
+                    assignment_id,
+                    clean_pid,
+                    clean_role,
+                    clean_tenant,
+                    granted_by,
+                    now_iso,
+                    expires_at,
+                    reason,
+                ),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "assignment_id": assignment_id,
+                "principal_id": clean_pid,
+                "role": clean_role,
+                "tenant_id": clean_tenant,
+                "granted_by": granted_by,
+                "granted_at": now_iso,
+                "expires_at": expires_at,
+                "revoked": False,
+                "reason": reason,
+            }
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to assign role: {exc}") from exc
+        finally:
+            conn.close()
+
+    def revoke_role(
+        self,
+        *,
+        assignment_id: str | None = None,
+        principal_id: str | None = None,
+        role: str | None = None,
+        tenant_id: str | None = None,
+        revoked_by: str,
+        reason: str | None = None,
+    ) -> int:
+        """Revoke active role assignment(s) by assignment_id or (principal_id, role)."""
+        now_iso = utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            if assignment_id is not None:
+                if tenant_id is not None:
+                    cur = conn.execute(
+                        "UPDATE role_assignments SET revoked = 1, revoked_at = ?, revoked_by = ?, "
+                        "reason = COALESCE(?, reason) "
+                        "WHERE assignment_id = ? AND tenant_id = ? AND revoked = 0;",
+                        (now_iso, revoked_by, reason, assignment_id, tenant_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE role_assignments SET revoked = 1, revoked_at = ?, revoked_by = ?, "
+                        "reason = COALESCE(?, reason) "
+                        "WHERE assignment_id = ? AND revoked = 0;",
+                        (now_iso, revoked_by, reason, assignment_id),
+                    )
+            elif principal_id is not None:
+                clean_p = principal_id.strip()
+                if role is not None and tenant_id is not None:
+                    cur = conn.execute(
+                        "UPDATE role_assignments SET revoked = 1, revoked_at = ?, revoked_by = ?, "
+                        "reason = COALESCE(?, reason) "
+                        "WHERE principal_id = ? AND role = ? AND tenant_id = ? AND revoked = 0;",
+                        (now_iso, revoked_by, reason, clean_p, role.strip().lower(), tenant_id),
+                    )
+                elif role is not None:
+                    cur = conn.execute(
+                        "UPDATE role_assignments SET revoked = 1, revoked_at = ?, revoked_by = ?, "
+                        "reason = COALESCE(?, reason) "
+                        "WHERE principal_id = ? AND role = ? AND revoked = 0;",
+                        (now_iso, revoked_by, reason, clean_p, role.strip().lower()),
+                    )
+                elif tenant_id is not None:
+                    cur = conn.execute(
+                        "UPDATE role_assignments SET revoked = 1, revoked_at = ?, revoked_by = ?, "
+                        "reason = COALESCE(?, reason) "
+                        "WHERE principal_id = ? AND tenant_id = ? AND revoked = 0;",
+                        (now_iso, revoked_by, reason, clean_p, tenant_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE role_assignments SET revoked = 1, revoked_at = ?, revoked_by = ?, "
+                        "reason = COALESCE(?, reason) "
+                        "WHERE principal_id = ? AND revoked = 0;",
+                        (now_iso, revoked_by, reason, clean_p),
+                    )
+            else:
+                conn.execute("ROLLBACK;")
+                return 0
+            count = cur.rowcount
+            conn.execute("COMMIT;")
+            return count
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to revoke role: {exc}") from exc
+        finally:
+            conn.close()
+
+    def list_role_assignments(
+        self,
+        *,
+        principal_id: str | None = None,
+        tenant_id: str | None = None,
+        include_revoked: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List role assignments with optional principal, tenant, and revocation filters."""
+        limit = max(1, min(limit, 500))
+        conn = self._connect()
+        try:
+            _cols = (
+                "SELECT assignment_id, principal_id, role, tenant_id, granted_by, granted_at, "
+                "expires_at, revoked, revoked_at, revoked_by, reason FROM role_assignments "
+            )
+            _order = " ORDER BY granted_at DESC LIMIT ?;"
+            rev_filter = "" if include_revoked else "revoked = 0"
+            if principal_id is not None and tenant_id is not None:
+                where = "WHERE principal_id = ? AND tenant_id = ?" + (
+                    " AND " + rev_filter if rev_filter else ""
+                )
+                rows = conn.execute(
+                    _cols + where + _order,
+                    (principal_id.strip(), tenant_id, limit),
+                ).fetchall()
+            elif principal_id is not None:
+                where = "WHERE principal_id = ?" + (" AND " + rev_filter if rev_filter else "")
+                rows = conn.execute(
+                    _cols + where + _order,
+                    (principal_id.strip(), limit),
+                ).fetchall()
+            elif tenant_id is not None:
+                where = "WHERE tenant_id = ?" + (" AND " + rev_filter if rev_filter else "")
+                rows = conn.execute(
+                    _cols + where + _order,
+                    (tenant_id, limit),
+                ).fetchall()
+            else:
+                where = ("WHERE " + rev_filter) if rev_filter else ""
+                rows = conn.execute(_cols + where + _order, (limit,)).fetchall()
+            now = time.time()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                exp = float(r[6]) if r[6] is not None else None
+                expired = exp is not None and now > exp
+                if not include_revoked and expired:
+                    continue
+                out.append(
+                    {
+                        "assignment_id": str(r[0]),
+                        "principal_id": str(r[1]),
+                        "role": str(r[2]),
+                        "tenant_id": str(r[3]),
+                        "granted_by": str(r[4]),
+                        "granted_at": str(r[5]),
+                        "expires_at": exp,
+                        "revoked": bool(r[7]),
+                        "revoked_at": str(r[8]) if r[8] is not None else None,
+                        "revoked_by": str(r[9]) if r[9] is not None else None,
+                        "reason": str(r[10]) if r[10] is not None else None,
+                    }
+                )
+            return out
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to list role assignments: {exc}") from exc
+        finally:
+            conn.close()
+
+    def get_active_roles(
+        self, principal_id: str, *, tenant_id: str = "default"
+    ) -> tuple[str, ...]:
+        """Return currently active, non-expired, non-revoked roles for principal in tenant."""
+        rows = self.list_role_assignments(
+            principal_id=principal_id, tenant_id=tenant_id, include_revoked=False
+        )
+        return tuple(dict.fromkeys(r["role"] for r in rows))
+
+    def record_admin_audit_event(
+        self,
+        *,
+        tenant_id: str,
+        actor_principal_id: str,
+        actor_principal_type: str,
+        action: str,
+        target_type: str,
+        target_id: str,
+        outcome: str,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist an immutable administrative audit event."""
+        event_id = f"adm_{uuid.uuid4().hex[:16]}"
+        now_iso = utc_now_iso()
+        details_json = canonicalize_json(details or {})
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO admin_audit_events (
+                    event_id, ts, tenant_id, actor_principal_id, actor_principal_type,
+                    action, target_type, target_id, outcome, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    event_id,
+                    now_iso,
+                    tenant_id,
+                    actor_principal_id,
+                    actor_principal_type,
+                    action,
+                    target_type,
+                    target_id,
+                    outcome,
+                    details_json,
+                ),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "event_id": event_id,
+                "ts": now_iso,
+                "tenant_id": tenant_id,
+                "actor_principal_id": actor_principal_id,
+                "actor_principal_type": actor_principal_type,
+                "action": action,
+                "target_type": target_type,
+                "target_id": target_id,
+                "outcome": outcome,
+                "details": details or {},
+            }
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to record admin audit event: {exc}") from exc
+        finally:
+            conn.close()
+
+    def list_admin_audit_events(
+        self,
+        *,
+        tenant_id: str | None = None,
+        action: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Query administrative audit events (bounded, optionally tenant-scoped)."""
+        limit = max(1, min(limit, 500))
+        offset = max(0, offset)
+        conn = self._connect()
+        try:
+            _cols = (
+                "SELECT event_id, ts, tenant_id, actor_principal_id, actor_principal_type, "
+                "action, target_type, target_id, outcome, details_json FROM admin_audit_events "
+            )
+            _order = " ORDER BY ts DESC LIMIT ? OFFSET ?;"
+            if tenant_id is not None and action is not None:
+                rows = conn.execute(
+                    _cols + "WHERE tenant_id = ? AND action = ?" + _order,
+                    (tenant_id, action, limit, offset),
+                ).fetchall()
+            elif tenant_id is not None:
+                rows = conn.execute(
+                    _cols + "WHERE tenant_id = ?" + _order,
+                    (tenant_id, limit, offset),
+                ).fetchall()
+            elif action is not None:
+                rows = conn.execute(
+                    _cols + "WHERE action = ?" + _order,
+                    (action, limit, offset),
+                ).fetchall()
+            else:
+                rows = conn.execute(_cols + _order, (limit, offset)).fetchall()
+            return [
+                {
+                    "event_id": str(r[0]),
+                    "ts": str(r[1]),
+                    "tenant_id": str(r[2]),
+                    "actor_principal_id": str(r[3]),
+                    "actor_principal_type": str(r[4]),
+                    "action": str(r[5]),
+                    "target_type": str(r[6]),
+                    "target_id": str(r[7]),
+                    "outcome": str(r[8]),
+                    "details": json.loads(str(r[9])) if r[9] else {},
+                }
+                for r in rows
+            ]
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to list admin audit events: {exc}") from exc
+        finally:
+            conn.close()
+
+    # --- Policy Lifecycle Persistence ---
+
+    def _row_to_policy_version(self, row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "version_id": str(row[0]),
+            "policy_id": str(row[1]),
+            "version_num": int(row[2]),
+            "tenant_id": str(row[3]),
+            "scope_level": str(row[4]),
+            "scope_target": str(row[5]),
+            "yaml_text": str(row[6]),
+            "content_sha256": str(row[7]),
+            "status": str(row[8]),
+            "created_by": str(row[9]),
+            "created_at": str(row[10]),
+            "approved_by": str(row[11]) if row[11] is not None else None,
+            "approved_at": str(row[12]) if row[12] is not None else None,
+            "activated_by": str(row[13]) if row[13] is not None else None,
+            "activated_at": str(row[14]) if row[14] is not None else None,
+            "retired_at": str(row[15]) if row[15] is not None else None,
+            "reason": str(row[16]) if row[16] is not None else None,
+        }
+
+    def create_policy_version(
+        self,
+        *,
+        policy_id: str,
+        yaml_text: str,
+        content_sha256: str,
+        tenant_id: str = "default",
+        scope_level: str = "tenant",
+        scope_target: str = "*",
+        created_by: str,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a new immutable policy draft version in SQLite."""
+        version_id = f"polv_{uuid.uuid4().hex[:16]}"
+        now_iso = utc_now_iso()
+        clean_tid = tenant_id.strip() or "default"
+        clean_pid = policy_id.strip()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version_num), 0) FROM policy_versions "
+                "WHERE tenant_id = ? AND policy_id = ?;",
+                (clean_tid, clean_pid),
+            ).fetchone()
+            next_num = int(row[0]) + 1 if row else 1
+            conn.execute(
+                """
+                INSERT INTO policy_versions (
+                    version_id, policy_id, version_num, tenant_id, scope_level, scope_target,
+                    yaml_text, content_sha256, status, created_by, created_at, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?);
+                """,
+                (
+                    version_id,
+                    clean_pid,
+                    next_num,
+                    clean_tid,
+                    scope_level,
+                    scope_target,
+                    yaml_text,
+                    content_sha256,
+                    created_by,
+                    now_iso,
+                    reason,
+                ),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "version_id": version_id,
+                "policy_id": clean_pid,
+                "version_num": next_num,
+                "tenant_id": clean_tid,
+                "scope_level": scope_level,
+                "scope_target": scope_target,
+                "yaml_text": yaml_text,
+                "content_sha256": content_sha256,
+                "status": "draft",
+                "created_by": created_by,
+                "created_at": now_iso,
+                "approved_by": None,
+                "approved_at": None,
+                "activated_by": None,
+                "activated_at": None,
+                "retired_at": None,
+                "reason": reason,
+            }
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to create policy version: {exc}") from exc
+        finally:
+            conn.close()
+
+    def get_policy_version(
+        self, version_id: str, *, tenant_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Fetch an immutable policy version record."""
+        conn = self._connect()
+        try:
+            _cols = (
+                "SELECT version_id, policy_id, version_num, tenant_id, scope_level, scope_target, "
+                "yaml_text, content_sha256, status, created_by, created_at, approved_by, "
+                "approved_at, activated_by, activated_at, retired_at, reason FROM policy_versions "
+            )
+            if tenant_id is not None:
+                row = conn.execute(
+                    _cols + "WHERE version_id = ? AND tenant_id = ?;",
+                    (version_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    _cols + "WHERE version_id = ?;",
+                    (version_id,),
+                ).fetchone()
+            return self._row_to_policy_version(row) if row is not None else None
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to get policy version: {exc}") from exc
+        finally:
+            conn.close()
+
+    def list_policy_versions(
+        self,
+        *,
+        tenant_id: str | None = None,
+        policy_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List policy versions with optional tenant, policy_id, and status filters."""
+        limit = max(1, min(limit, 500))
+        conn = self._connect()
+        try:
+            _cols = (
+                "SELECT version_id, policy_id, version_num, tenant_id, scope_level, scope_target, "
+                "yaml_text, content_sha256, status, created_by, created_at, approved_by, "
+                "approved_at, activated_by, activated_at, retired_at, reason FROM policy_versions "
+            )
+            _order = " ORDER BY version_num DESC LIMIT ?;"
+            if tenant_id is not None and policy_id is not None and status is not None:
+                rows = conn.execute(
+                    _cols + "WHERE tenant_id = ? AND policy_id = ? AND status = ?" + _order,
+                    (tenant_id, policy_id, status, limit),
+                ).fetchall()
+            elif tenant_id is not None and policy_id is not None:
+                rows = conn.execute(
+                    _cols + "WHERE tenant_id = ? AND policy_id = ?" + _order,
+                    (tenant_id, policy_id, limit),
+                ).fetchall()
+            elif tenant_id is not None and status is not None:
+                rows = conn.execute(
+                    _cols + "WHERE tenant_id = ? AND status = ?" + _order,
+                    (tenant_id, status, limit),
+                ).fetchall()
+            elif tenant_id is not None:
+                rows = conn.execute(
+                    _cols + "WHERE tenant_id = ?" + _order,
+                    (tenant_id, limit),
+                ).fetchall()
+            elif policy_id is not None and status is not None:
+                rows = conn.execute(
+                    _cols + "WHERE policy_id = ? AND status = ?" + _order,
+                    (policy_id, status, limit),
+                ).fetchall()
+            elif policy_id is not None:
+                rows = conn.execute(
+                    _cols + "WHERE policy_id = ?" + _order,
+                    (policy_id, limit),
+                ).fetchall()
+            elif status is not None:
+                rows = conn.execute(
+                    _cols + "WHERE status = ?" + _order,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(_cols + _order, (limit,)).fetchall()
+            return [self._row_to_policy_version(r) for r in rows]
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to list policy versions: {exc}") from exc
+        finally:
+            conn.close()
+
+    def get_active_policy_version(
+        self,
+        *,
+        tenant_id: str = "default",
+        scope_level: str = "tenant",
+        scope_target: str = "*",
+    ) -> dict[str, Any] | None:
+        """Fetch the currently active policy version for a tenant and scope."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT version_id, policy_id, version_num, tenant_id, scope_level, scope_target, "
+                "yaml_text, content_sha256, status, created_by, created_at, approved_by, "
+                "approved_at, activated_by, activated_at, retired_at, reason "
+                "FROM policy_versions "
+                "WHERE tenant_id = ? AND scope_level = ? AND scope_target = ? "
+                "AND status = 'active' LIMIT 1;",
+                (tenant_id, scope_level, scope_target),
+            ).fetchone()
+            return self._row_to_policy_version(row) if row is not None else None
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to get active policy version: {exc}") from exc
+        finally:
+            conn.close()
+
+    def transition_policy_version(
+        self,
+        version_id: str,
+        *,
+        to_status: str,
+        actor_id: str,
+        tenant_id: str | None = None,
+        expected_active_version_num: int | None = None,
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically transition a policy version, enforcing lifecycle and concurrency guards."""
+        now_iso = utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            _cols = (
+                "SELECT version_id, policy_id, version_num, tenant_id, scope_level, scope_target, "
+                "yaml_text, content_sha256, status, created_by, created_at, approved_by, "
+                "approved_at, activated_by, activated_at, retired_at, reason FROM policy_versions "
+            )
+            if tenant_id is not None:
+                row = conn.execute(
+                    _cols + "WHERE version_id = ? AND tenant_id = ?;",
+                    (version_id, tenant_id),
+                ).fetchone()
+            else:
+                row = conn.execute(_cols + "WHERE version_id = ?;", (version_id,)).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK;")
+                raise ReceiptError(f"Policy version '{version_id}' not found")
+
+            rec = self._row_to_policy_version(row)
+            cur_status = rec["status"]
+            if cur_status == "unsafe" and to_status != "unsafe":
+                conn.execute("ROLLBACK;")
+                raise ReceiptError(
+                    f"Policy version '{version_id}' is marked unsafe and cannot transition"
+                )
+
+            allowed_from: dict[str, set[str]] = {
+                "validated": {"draft"},
+                "pending_approval": {"validated"},
+                "approved": {"pending_approval"},
+                "active": {"approved", "retired", "rolled_back"},
+                "retired": {"active", "approved"},
+                "rolled_back": {"active"},
+                "unsafe": {
+                    "draft",
+                    "validated",
+                    "pending_approval",
+                    "approved",
+                    "active",
+                    "retired",
+                    "rolled_back",
+                },
+            }
+            if to_status not in allowed_from or cur_status not in allowed_from[to_status]:
+                conn.execute("ROLLBACK;")
+                raise ReceiptError(
+                    f"Invalid policy lifecycle transition: {cur_status!r} -> {to_status!r}"
+                )
+
+            if to_status == "active":
+                active_row = conn.execute(
+                    "SELECT version_id, version_num FROM policy_versions "
+                    "WHERE tenant_id = ? AND scope_level = ? AND scope_target = ? "
+                    "AND status = 'active' LIMIT 1;",
+                    (rec["tenant_id"], rec["scope_level"], rec["scope_target"]),
+                ).fetchone()
+                cur_active_num = int(active_row[1]) if active_row is not None else 0
+                if (
+                    expected_active_version_num is not None
+                    and cur_active_num != expected_active_version_num
+                ):
+                    conn.execute("ROLLBACK;")
+                    raise ReceiptError(
+                        f"Concurrent policy update conflict: expected active version "
+                        f"{expected_active_version_num}, found {cur_active_num}"
+                    )
+                if active_row is not None and str(active_row[0]) != version_id:
+                    retire_to = (
+                        "rolled_back" if cur_status in ("retired", "rolled_back") else "retired"
+                    )
+                    conn.execute(
+                        "UPDATE policy_versions SET status = ?, retired_at = ? "
+                        "WHERE version_id = ?;",
+                        (retire_to, now_iso, str(active_row[0])),
+                    )
+                conn.execute(
+                    "UPDATE policy_versions SET status = 'active', activated_by = ?, "
+                    "activated_at = ?, reason = COALESCE(?, reason) WHERE version_id = ?;",
+                    (actor_id, now_iso, reason, version_id),
+                )
+            elif to_status == "approved":
+                conn.execute(
+                    "UPDATE policy_versions SET status = 'approved', approved_by = ?, "
+                    "approved_at = ?, reason = COALESCE(?, reason) WHERE version_id = ?;",
+                    (actor_id, now_iso, reason, version_id),
+                )
+            elif to_status in ("retired", "rolled_back"):
+                conn.execute(
+                    "UPDATE policy_versions SET status = ?, retired_at = ?, "
+                    "reason = COALESCE(?, reason) WHERE version_id = ?;",
+                    (to_status, now_iso, reason, version_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE policy_versions SET status = ?, reason = COALESCE(?, reason) "
+                    "WHERE version_id = ?;",
+                    (to_status, reason, version_id),
+                )
+            conn.execute("COMMIT;")
+        except ReceiptError:
+            raise
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to transition policy version: {exc}") from exc
+        finally:
+            conn.close()
+
+        updated = self.get_policy_version(version_id, tenant_id=tenant_id)
+        assert updated is not None
+        return updated
+
+    # --- Retention Governance ---
+
+    def set_retention_policy(
+        self,
+        tenant_id: str,
+        *,
+        min_retention_days: int = 90,
+        legal_hold: bool = False,
+        updated_by: str,
+    ) -> dict[str, Any]:
+        """Configure per-tenant audit retention and legal hold policy."""
+        clean_tid = tenant_id.strip() or "default"
+        days = max(1, int(min_retention_days))
+        now_iso = utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT INTO retention_policies (
+                    tenant_id, min_retention_days, legal_hold, updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id) DO UPDATE SET
+                    min_retention_days = excluded.min_retention_days,
+                    legal_hold = excluded.legal_hold,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at;
+                """,
+                (clean_tid, days, 1 if legal_hold else 0, updated_by, now_iso),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "tenant_id": clean_tid,
+                "min_retention_days": days,
+                "legal_hold": bool(legal_hold),
+                "updated_by": updated_by,
+                "updated_at": now_iso,
+            }
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute("ROLLBACK;")
+            raise ReceiptError(f"Failed to set retention policy: {exc}") from exc
+        finally:
+            conn.close()
+
+    def get_retention_policy(self, tenant_id: str = "default") -> dict[str, Any]:
+        """Fetch retention policy for a tenant (defaults to 90 days, no legal hold)."""
+        clean_tid = tenant_id.strip() or "default"
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT tenant_id, min_retention_days, legal_hold, updated_by, updated_at "
+                "FROM retention_policies WHERE tenant_id = ? LIMIT 1;",
+                (clean_tid,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "tenant_id": clean_tid,
+                    "min_retention_days": 90,
+                    "legal_hold": False,
+                    "updated_by": "system:default",
+                    "updated_at": None,
+                }
+            return {
+                "tenant_id": str(row[0]),
+                "min_retention_days": int(row[1]),
+                "legal_hold": bool(row[2]),
+                "updated_by": str(row[3]),
+                "updated_at": str(row[4]),
+            }
+        except sqlite3.Error as exc:
+            raise ReceiptError(f"Failed to get retention policy: {exc}") from exc
+        finally:
+            conn.close()
+
+    def check_retention_allows_purge(
+        self,
+        tenant_id: str,
+        *,
+        record_age_days: float,
+    ) -> tuple[bool, str]:
+        """Return (allowed, reason); fails closed if legal_hold or within min_retention_days."""
+        pol = self.get_retention_policy(tenant_id)
+        if pol["legal_hold"]:
+            return False, f"Legal hold active for tenant '{pol['tenant_id']}'"
+        if record_age_days < float(pol["min_retention_days"]):
+            return (
+                False,
+                f"Record age {record_age_days:.1f}d is within min_retention_days "
+                f"({pol['min_retention_days']}d)",
+            )
+        return True, "Retention window elapsed"
+
     def recover_system_state(self) -> dict[str, Any]:
         """Unified startup recovery reconciling state from any prior crashes or abrupt restarts."""
         # 1. Stale approvals cleanup
@@ -4994,6 +6372,7 @@ def verify_log(
                 provenance_digest=rec.provenance_digest,
                 taint_level=rec.taint_level,
                 claimed_identity=rec.claimed_identity,
+                tenant_id=rec.tenant_id,
             )
             if computed != rec.entry_hash:
                 errors.append(

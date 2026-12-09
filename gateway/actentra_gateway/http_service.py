@@ -213,6 +213,11 @@ ROUTE_SCOPE_MATRIX: dict[tuple[str, str], tuple[str, ...]] = {
     ("GET", "/v1/sessions"): ("sessions:read",),
     ("GET", "/v1/sessions/*"): ("sessions:read",),
     ("GET", "/v1/metrics"): ("system:metrics", "metrics:read", "operator:access"),
+    ("GET", "/v1/admin/tenants"): ("tenants:read", "tenants:manage"),
+    ("GET", "/v1/admin/roles"): ("roles:read",),
+    ("GET", "/v1/admin/policies"): ("policies:read",),
+    ("GET", "/v1/admin/audit"): ("admin:audit:read",),
+    ("GET", "/v1/admin/retention"): ("audit:verify", "receipts:read"),
     # POST routes (state-mutating action authorization)
     ("POST", "/v1/crossings"): ("crossings:submit", "crossings:propose", "crossings:evaluate"),
     ("POST", "/v1/protocol/execute"): ("crossings:propose", "crossings:execute"),
@@ -234,6 +239,17 @@ ROUTE_SCOPE_MATRIX: dict[tuple[str, str], tuple[str, ...]] = {
     ("POST", "/v1/unfreeze"): ("system:unfreeze",),
     ("POST", "/v1/delegations"): ("delegations:create",),
     ("POST", "/v1/sessions"): ("sessions:create",),
+    ("POST", "/v1/admin/tenants"): ("tenants:manage",),
+    ("POST", "/v1/admin/roles"): ("roles:assign",),
+    ("POST", "/v1/admin/roles/revoke"): ("roles:revoke",),
+    ("POST", "/v1/admin/policies/draft"): ("policies:write",),
+    ("POST", "/v1/admin/policies/*/validate"): ("policies:write", "policies:lint"),
+    ("POST", "/v1/admin/policies/*/submit"): ("policies:submit", "policies:write"),
+    ("POST", "/v1/admin/policies/*/approve"): ("policies:approve",),
+    ("POST", "/v1/admin/policies/*/activate"): ("policies:activate",),
+    ("POST", "/v1/admin/policies/*/rollback"): ("policies:rollback",),
+    ("POST", "/v1/admin/approvals/*/revoke"): ("approvals:revoke", "approvals:write"),
+    ("POST", "/v1/admin/retention"): ("audit:retention", "system:admin"),
     # DELETE routes
     ("DELETE", "/v1/trace/links/*"): ("trace:delete",),
     ("DELETE", "/v1/delegations/*"): ("delegations:revoke",),
@@ -899,7 +915,7 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/metrics":
-            self._send_json(HTTPStatus.OK, services.get_metrics())
+            self._send_json(HTTPStatus.OK, services.get_metrics(caller_context=caller_ctx))
             return
 
         if path == "/v1/crossings/pending":
@@ -1224,6 +1240,76 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
                 self._send_forbidden(str(exc))
             return
 
+        if path.startswith("/v1/admin/"):
+            self._handle_admin_get(path, query, caller_ctx, services)
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Route '{path}' not found"})
+
+    def _handle_admin_get(
+        self,
+        path: str,
+        query: dict[str, list[str]],
+        caller_ctx: CallerContext,
+        services: AppServices,
+    ) -> None:
+        try:
+            limit = max(1, min(int(query.get("limit", ["100"])[0]), 500))
+            offset = max(0, int(query.get("offset", ["0"])[0]))
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid pagination parameter"})
+            return
+
+        try:
+            if path == "/v1/admin/tenants":
+                if caller_ctx.is_platform_admin:
+                    tenants = services.boundary.receipt_store.list_tenants(
+                        limit=limit, offset=offset
+                    )
+                else:
+                    t = services.boundary.receipt_store.get_tenant(caller_ctx.tenant_id)
+                    tenants = [t] if t is not None else []
+                self._send_json(HTTPStatus.OK, {"tenants": tenants})
+                return
+            if path == "/v1/admin/roles":
+                pid = query.get("principal_id", [None])[0]
+                include_rev = query.get("include_revoked", ["false"])[0].lower() == "true"
+                roles = services.list_role_assignments(
+                    principal_id=pid,
+                    include_revoked=include_rev,
+                    limit=limit,
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.OK, {"assignments": roles})
+                return
+            if path == "/v1/admin/policies":
+                pol_id = query.get("policy_id", [None])[0]
+                st = query.get("status", [None])[0]
+                versions = services.list_policy_versions(
+                    policy_id=pol_id,
+                    status=st,
+                    limit=limit,
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.OK, {"versions": versions})
+                return
+            if path == "/v1/admin/audit":
+                act = query.get("action", [None])[0]
+                events = services.list_admin_audit_events(
+                    action=act,
+                    limit=limit,
+                    offset=offset,
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.OK, {"events": events})
+                return
+            if path == "/v1/admin/retention":
+                pol = services.get_retention_policy(caller_context=caller_ctx)
+                self._send_json(HTTPStatus.OK, pol)
+                return
+        except IdentitySecurityError as exc:
+            self._send_forbidden(str(exc))
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Route '{path}' not found"})
 
     def do_POST(self) -> None:
@@ -2190,6 +2276,149 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
                 )
             return
 
+        if path.startswith("/v1/admin/"):
+            self._handle_admin_post(path, caller_ctx, services)
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Route '{path}' not found"})
+
+    def _handle_admin_post(
+        self,
+        path: str,
+        caller_ctx: CallerContext,
+        services: AppServices,
+    ) -> None:
+        try:
+            data = self._read_json_body()
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid body: {exc}"})
+            return
+
+        try:
+            if path == "/v1/admin/tenants":
+                if not caller_ctx.is_platform_admin and not caller_ctx.has_scope("tenants:manage"):
+                    self._send_forbidden("Missing tenants:manage scope")
+                    return
+                tid = str(data.get("tenant_id", "")).strip()
+                if not tid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "tenant_id is required"})
+                    return
+                if not caller_ctx.is_platform_admin and tid != caller_ctx.tenant_id:
+                    self._send_forbidden("Cannot create another tenant without platform:admin")
+                    return
+                created = services.boundary.receipt_store.create_tenant(
+                    tid,
+                    display_name=str(data.get("display_name") or tid),
+                    org_id=data.get("org_id"),
+                    created_by=caller_ctx.authenticated_identity,
+                )
+                self._send_json(HTTPStatus.CREATED, created)
+                return
+            if path == "/v1/admin/roles":
+                rec = services.assign_role(
+                    principal_id=str(data.get("principal_id", "")),
+                    role=str(data.get("role", "")),
+                    reason=data.get("reason"),
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.CREATED, rec)
+                return
+            if path == "/v1/admin/roles/revoke":
+                res = services.revoke_role(
+                    assignment_id=data.get("assignment_id"),
+                    principal_id=data.get("principal_id"),
+                    role=data.get("role"),
+                    reason=data.get("reason"),
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/v1/admin/policies/draft":
+                rec = services.create_policy_draft(
+                    yaml_text=str(data.get("yaml_text", "")),
+                    policy_id=data.get("policy_id"),
+                    scope_level=str(data.get("scope_level", "tenant")),
+                    scope_target=str(data.get("scope_target", "*")),
+                    reason=data.get("reason"),
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.CREATED, rec)
+                return
+            if path.startswith("/v1/admin/policies/") and path.endswith("/validate"):
+                vid = path[len("/v1/admin/policies/") : -len("/validate")]
+                self._send_json(
+                    HTTPStatus.OK,
+                    services.validate_policy_draft(vid, caller_context=caller_ctx),
+                )
+                return
+            if path.startswith("/v1/admin/policies/") and path.endswith("/submit"):
+                vid = path[len("/v1/admin/policies/") : -len("/submit")]
+                self._send_json(
+                    HTTPStatus.OK,
+                    services.submit_policy_for_approval(
+                        vid, reason=data.get("reason"), caller_context=caller_ctx
+                    ),
+                )
+                return
+            if path.startswith("/v1/admin/policies/") and path.endswith("/approve"):
+                vid = path[len("/v1/admin/policies/") : -len("/approve")]
+                self._send_json(
+                    HTTPStatus.OK,
+                    services.approve_policy_version(
+                        vid, reason=data.get("reason"), caller_context=caller_ctx
+                    ),
+                )
+                return
+            if path.startswith("/v1/admin/policies/") and path.endswith("/activate"):
+                vid = path[len("/v1/admin/policies/") : -len("/activate")]
+                self._send_json(
+                    HTTPStatus.OK,
+                    services.activate_policy_version(
+                        vid,
+                        expected_active_version_num=data.get("expected_active_version_num"),
+                        reason=data.get("reason"),
+                        caller_context=caller_ctx,
+                    ),
+                )
+                return
+            if path.startswith("/v1/admin/policies/") and path.endswith("/rollback"):
+                vid = path[len("/v1/admin/policies/") : -len("/rollback")]
+                self._send_json(
+                    HTTPStatus.OK,
+                    services.rollback_policy_version(
+                        vid,
+                        expected_active_version_num=data.get("expected_active_version_num"),
+                        reason=str(data.get("reason") or "rollback"),
+                        caller_context=caller_ctx,
+                    ),
+                )
+                return
+            if path.startswith("/v1/admin/approvals/") and path.endswith("/revoke"):
+                cid = path[len("/v1/admin/approvals/") : -len("/revoke")]
+                res = services.revoke_approval(
+                    cid,
+                    reason=str(data.get("reason") or "revoked_by_admin"),
+                    caller_context=caller_ctx,
+                )
+                if "error" in res:
+                    self._send_json(HTTPStatus.BAD_REQUEST, res)
+                else:
+                    self._send_json(HTTPStatus.OK, res)
+                return
+            if path == "/v1/admin/retention":
+                pol = services.set_retention_policy(
+                    min_retention_days=int(data.get("min_retention_days", 90)),
+                    legal_hold=bool(data.get("legal_hold", False)),
+                    caller_context=caller_ctx,
+                )
+                self._send_json(HTTPStatus.OK, pol)
+                return
+        except IdentitySecurityError as exc:
+            self._send_forbidden(str(exc))
+            return
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Route '{path}' not found"})
 
     def do_DELETE(self) -> None:

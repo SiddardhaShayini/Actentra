@@ -531,6 +531,15 @@ class Boundary:
     def engine(self) -> PolicyEngine:
         return self._engine
 
+    def reload_policy(self, pack: PolicyPack) -> None:
+        """Atomically replace the active PolicyEngine while preserving frozen state."""
+        with self._lock:
+            was_frozen = self._engine.frozen
+            new_engine = PolicyEngine(pack)
+            if was_frozen:
+                new_engine.freeze()
+            self._engine = new_engine
+
     @property
     def receipt_store(self) -> ReceiptStore:
         return self._store
@@ -667,6 +676,7 @@ class Boundary:
             delegation_grant_id=(
                 caller_context.delegation_grant_id if caller_context else None
             ),
+            tenant_id=(caller_context.tenant_id if caller_context else envelope.tenant_id),
         )
         with self._lock:
             key = (envelope.session_id, envelope.canonical_hash)
@@ -685,7 +695,9 @@ class Boundary:
                 return True
 
         # Check persistent SQLite pending approvals store
-        pending = self._store.get_pending_approval(envelope.crossing_id)
+        pending = self._store.get_pending_approval(
+            envelope.crossing_id, tenant_id=envelope.tenant_id
+        )
         if (
             pending is not None
             and pending.status == "approved"
@@ -698,7 +710,9 @@ class Boundary:
                 and pending.approval_context_hash != expected_ctx_hash
             ):
                 return False
-            return self._store.claim_approval_for_execution(envelope.crossing_id)
+            return self._store.claim_approval_for_execution(
+                envelope.crossing_id, tenant_id=envelope.tenant_id
+            )
         return False
 
     def grant_approval(
@@ -1167,6 +1181,7 @@ class Boundary:
                 declared_by=declared_by,
                 provenance=prov_items,
                 idempotency_key=idempotency_key,
+                tenant_id=ctx.tenant_id if ctx is not None else "default",
             )
         except EnvelopeError as exc:
             # Fail closed (I2): malformed/non-canonical action is never allowed.
@@ -1213,6 +1228,7 @@ class Boundary:
             canonical_hash=envelope.canonical_hash,
             idempotency_key=idempotency_key,
             initial_state="created",
+            tenant_id=envelope.tenant_id,
         )
 
         # Multi-agent coordination conflict check:

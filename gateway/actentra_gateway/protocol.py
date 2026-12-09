@@ -187,6 +187,19 @@ def parse_gateway_request(
         else "untrusted_external"
     )
 
+    claimed_tenant = raw.get("tenant_id") or agent_obj.get("tenant_id")
+    if (
+        claimed_tenant is not None
+        and caller_context is not None
+        and str(claimed_tenant).strip() != caller_context.tenant_id
+        and not caller_context.is_platform_admin
+    ):
+        raise GatewayProtocolError(
+            f"Tenant substitution rejected: caller bound to '{caller_context.tenant_id}', "
+            f"request claimed '{claimed_tenant}'",
+            code="malformed_input",
+        )
+
     adapter_req = AdapterRequest(
         contract_version=ADAPTER_CONTRACT_VERSION,
         adapter_id=adapter_obj["id"],
@@ -207,6 +220,7 @@ def parse_gateway_request(
         model=str(agent_obj.get("model", "unknown")),
         idempotency_key=action_obj.get("idempotency_key"),
         caller_context=caller_context,
+        tenant_id=str(claimed_tenant).strip() if claimed_tenant is not None else None,
     )
 
     try:

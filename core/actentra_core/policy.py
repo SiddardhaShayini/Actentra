@@ -586,3 +586,88 @@ def lint_policy(pack: PolicyPack) -> list[str]:
                     "with an identical matcher."
                 )
     return warnings
+
+
+POLICY_SCOPE_LEVELS: tuple[str, ...] = (
+    "organization",
+    "tenant",
+    "team",
+    "application",
+    "agent",
+    "environment",
+)
+
+POLICY_LIFECYCLE_STATES: frozenset[str] = frozenset(
+    {
+        "draft",
+        "validated",
+        "pending_approval",
+        "approved",
+        "active",
+        "retired",
+        "rolled_back",
+        "unsafe",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedPolicyBinding:
+    """Binds a PolicyPack to an organizational scope level and target."""
+
+    scope_level: str
+    scope_target: str
+    pack: PolicyPack
+
+
+def evaluate_scoped_policies(
+    envelope: ActionEnvelope,
+    bindings: list[ScopedPolicyBinding] | tuple[ScopedPolicyBinding, ...],
+    *,
+    record_rate_limit: bool = True,
+) -> Decision:
+    """Deterministically compose scoped policies with mandatory deny-overrides.
+
+    Evaluates policies ordered from broadest scope (organization) to narrowest
+    (environment). A lower-level policy can never weaken a higher-level DENY, HOLD,
+    or ASK decision. Fails closed if no policy bindings are provided.
+    """
+    if not bindings:
+        return Decision(
+            verdict=Verdict.DENY,
+            rule_id="policy:no-scoped-policies",
+            reason="No applicable scoped policies configured; failing closed.",
+            policy_version="0",
+            canonical_hash=envelope.canonical_hash,
+        )
+
+    scope_order = {lvl: idx for idx, lvl in enumerate(POLICY_SCOPE_LEVELS)}
+    ordered = sorted(
+        bindings,
+        key=lambda b: scope_order.get(b.scope_level, len(POLICY_SCOPE_LEVELS)),
+    )
+
+    strongest: Decision | None = None
+    strongest_scope: str = ""
+    for binding in ordered:
+        engine = PolicyEngine(binding.pack)
+        dec = engine.evaluate(envelope, record_rate_limit=record_rate_limit)
+        if (
+            strongest is None
+            or VERDICT_PRECEDENCE[dec.verdict] > VERDICT_PRECEDENCE[strongest.verdict]
+        ):
+            strongest = dec
+            strongest_scope = f"{binding.scope_level}:{binding.scope_target}"
+
+    assert strongest is not None
+    return Decision(
+        verdict=strongest.verdict,
+        rule_id=f"{strongest_scope}:{strongest.rule_id}",
+        reason=strongest.reason,
+        policy_version=strongest.policy_version,
+        canonical_hash=strongest.canonical_hash,
+        risk_tags=strongest.risk_tags,
+        constraints=strongest.constraints,
+        shadow=strongest.shadow,
+        would_verdict=strongest.would_verdict,
+    )

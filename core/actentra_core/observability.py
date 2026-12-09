@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from collections import defaultdict
 from typing import Any
 
@@ -45,25 +46,102 @@ def sanitize_operational_data(data: Any) -> Any:
     return data
 
 
-class OperationalMetrics:
-    """Thread-safe operational telemetry and health metrics collector."""
+def generate_correlation_id() -> str:
+    """Generate a unique correlation identifier for cross-component tracing."""
+    return f"corr_{uuid.uuid4().hex[:16]}"
 
-    def __init__(self) -> None:
+
+def _bound_log_value(val: Any, *, max_str_len: int = 512) -> Any:
+    if isinstance(val, str):
+        return val[:max_str_len] + "...[TRUNCATED]" if len(val) > max_str_len else val
+    if isinstance(val, dict):
+        return {
+            str(k)[:64]: _bound_log_value(v, max_str_len=max_str_len)
+            for k, v in list(val.items())[:32]
+        }
+    if isinstance(val, (list, tuple)):
+        return [_bound_log_value(x, max_str_len=max_str_len) for x in list(val)[:32]]
+    return val
+
+
+def emit_operational_event(
+    event_type: str,
+    *,
+    correlation_id: str | None = None,
+    tenant_id: str | None = None,
+    level: str = "INFO",
+    **fields: Any,
+) -> dict[str, Any]:
+    """Emit a sanitized, size-bounded operational log event (separate from security receipts)."""
+    payload: dict[str, Any] = {
+        "event": event_type[:128],
+        "correlation_id": correlation_id or generate_correlation_id(),
+    }
+    if tenant_id is not None:
+        payload["tenant_id"] = tenant_id[:64]
+    cleaned = sanitize_operational_data(fields)
+    payload["details"] = _bound_log_value(cleaned)
+    log_fn = getattr(logger, level.lower(), logger.info)
+    log_fn("%s", payload)
+    return payload
+
+
+class OperationalMetrics:
+    """Thread-safe, cardinality-bounded operational telemetry and health metrics collector."""
+
+    def __init__(
+        self,
+        *,
+        max_counters: int = 256,
+        max_tenants: int = 128,
+        max_latency_ops: int = 64,
+    ) -> None:
         self._lock = threading.Lock()
         self._counters: dict[str, int] = defaultdict(int)
+        self._tenant_counters: dict[str, dict[str, int]] = {}
         self._latencies: dict[str, list[float]] = defaultdict(list)
         self._max_latency_samples = 200
+        self._max_counters = max_counters
+        self._max_tenants = max_tenants
+        self._max_latency_ops = max_latency_ops
         self._start_time = time.time()
 
     def increment(self, metric_name: str, count: int = 1) -> None:
-        """Increment a monotonically increasing operational counter."""
+        """Increment a monotonically increasing operational counter (cardinality-bounded)."""
         with self._lock:
+            if metric_name not in self._counters and len(self._counters) >= self._max_counters:
+                self._counters["_cardinality_overflow"] += count
+                return
             self._counters[metric_name] += count
 
+    def increment_tenant(self, tenant_id: str, metric_name: str, count: int = 1) -> None:
+        """Increment a tenant-scoped operational counter (cardinality-bounded)."""
+        clean_tid = (tenant_id or "default").strip() or "default"
+        with self._lock:
+            bucket = self._tenant_counters.get(clean_tid)
+            if bucket is None:
+                if len(self._tenant_counters) >= self._max_tenants:
+                    self._counters["_tenant_cardinality_overflow"] += count
+                    return
+                bucket = defaultdict(int)
+                self._tenant_counters[clean_tid] = bucket
+            if metric_name not in bucket and len(bucket) >= self._max_counters:
+                bucket["_cardinality_overflow"] += count
+                return
+            bucket[metric_name] += count
+
+    def snapshot_for_tenant(self, tenant_id: str) -> dict[str, int]:
+        """Return isolated operational counters for a single tenant only."""
+        clean_tid = (tenant_id or "default").strip() or "default"
+        with self._lock:
+            return dict(self._tenant_counters.get(clean_tid, {}))
+
     def record_latency(self, operation: str, duration_seconds: float) -> None:
-        """Record an operation latency sample (in seconds)."""
+        """Record an operation latency sample (in seconds), bounded by max_latency_ops."""
         duration_ms = max(0.0, duration_seconds * 1000.0)
         with self._lock:
+            if operation not in self._latencies and len(self._latencies) >= self._max_latency_ops:
+                return
             samples = self._latencies[operation]
             samples.append(duration_ms)
             if len(samples) > self._max_latency_samples:
@@ -133,6 +211,13 @@ class OperationalMetrics:
                 "integrity_checks_failed": counters.get("storage_integrity_checks_failed", 0),
                 "recoveries_completed": counters.get("storage_recoveries_completed", 0),
             },
+            "security_ops": {
+                "auth_failures": counters.get("auth_failures", 0),
+                "worker_failures": counters.get("worker_failures", 0),
+                "worker_timeouts": counters.get("worker_timeouts", 0),
+                "audit_exports_delivered": counters.get("audit_exports_delivered", 0),
+                "audit_exports_failed": counters.get("audit_exports_failed", 0),
+            },
             "latencies": latencies_summary,
         }
 
@@ -140,6 +225,7 @@ class OperationalMetrics:
         """Reset all metrics (primarily for test isolation)."""
         with self._lock:
             self._counters.clear()
+            self._tenant_counters.clear()
             self._latencies.clear()
             self._start_time = time.time()
 
