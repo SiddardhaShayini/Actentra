@@ -507,25 +507,43 @@ class FunctionCallAdapter:
 
     def execute_call(
         self,
-        tool_call: dict[str, Any],
+        tool_call: Any,
         *,
         provenance: list[ProvenanceItem] | tuple[ProvenanceItem, ...] = (),
         user_goal: str | None = None,
         caller_context: CallerContext | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a tool call dict and return an OpenAI-compatible tool response message.
+        """Execute a tool call dict or OpenAI SDK tool-call object.
 
-        Supports both standard OpenAI format:
-            {"id": "call_1", "type": "function", "function": {"name": "..", "arguments": "{}"}}
-        and direct format:
-            {"name": "...", "arguments": {...}}
+        Supports standard OpenAI dicts, direct ``{"name", "arguments"}`` dicts,
+        and duck-typed OpenAI SDK objects (``ChatCompletionMessageToolCall`` and
+        ``ResponseFunctionToolCall``).
         """
         if not isinstance(tool_call, dict):
-            err_msg = f"Invalid tool_call payload type {type(tool_call).__name__}; expected dict"
-            if self._raise_on_blocked:
-                raise TypeError(err_msg)
-            return self._error_response("call_default", err_msg)
+            if hasattr(tool_call, "function") and getattr(tool_call, "function", None) is not None:
+                fn_obj = tool_call.function
+                tool_call = {
+                    "id": getattr(tool_call, "id", None),
+                    "type": getattr(tool_call, "type", "function"),
+                    "function": {
+                        "name": getattr(fn_obj, "name", None),
+                        "arguments": getattr(fn_obj, "arguments", None),
+                    },
+                }
+            elif hasattr(tool_call, "name") and hasattr(tool_call, "arguments"):
+                tool_call = {
+                    "id": getattr(tool_call, "call_id", None) or getattr(tool_call, "id", None),
+                    "name": getattr(tool_call, "name", None),
+                    "arguments": getattr(tool_call, "arguments", None),
+                }
+            else:
+                err_msg = (
+                    f"Invalid tool_call payload type {type(tool_call).__name__}; expected dict"
+                )
+                if self._raise_on_blocked:
+                    raise TypeError(err_msg)
+                return self._error_response("call_default", err_msg)
 
         call_id = str(tool_call.get("id") or "call_default")
 
@@ -661,6 +679,47 @@ class FunctionCallAdapter:
             if self._raise_on_blocked:
                 raise
             return self._error_response(call_id, f"Tool execution failed: {type(exc).__name__}")
+
+    def execute_tool_calls(
+        self,
+        response_or_calls: Any,
+        *,
+        provenance: list[ProvenanceItem] | tuple[ProvenanceItem, ...] = (),
+        user_goal: str | None = None,
+        caller_context: CallerContext | None = None,
+        idempotency_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute tool calls from an OpenAI ChatCompletion, Message, Response, or list."""
+        calls: list[Any]
+        if isinstance(response_or_calls, (list, tuple)):
+            calls = list(response_or_calls)
+        elif hasattr(response_or_calls, "choices") and response_or_calls.choices:
+            msg = response_or_calls.choices[0].message
+            calls = list(getattr(msg, "tool_calls", None) or ())
+        elif hasattr(response_or_calls, "tool_calls"):
+            calls = list(getattr(response_or_calls, "tool_calls", None) or ())
+        elif hasattr(response_or_calls, "output"):
+            calls = [
+                item
+                for item in (getattr(response_or_calls, "output", None) or ())
+                if (isinstance(item, dict) and item.get("type") == "function_call")
+                or getattr(item, "type", None) == "function_call"
+            ]
+        else:
+            raise TypeError(
+                f"Expected OpenAI response/message or sequence of tool calls, "
+                f"got {type(response_or_calls).__name__}"
+            )
+        return [
+            self.execute_call(
+                call,
+                provenance=provenance,
+                user_goal=user_goal,
+                caller_context=caller_context,
+                idempotency_key=idempotency_key,
+            )
+            for call in calls
+        ]
 
     def _invoke_callable(self, fn: Callable[..., Any], args: dict[str, Any]) -> Any:
         sig = inspect.signature(fn)

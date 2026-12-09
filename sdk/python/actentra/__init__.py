@@ -3,9 +3,14 @@
 from actentra.adapters import (
     AnthropicToolAdapter,
     FunctionCallAdapter,
+    GoogleGenAIToolAdapter,
     LangChainToolWrapper,
+    LangGraphToolAdapter,
+    LlamaIndexToolWrapper,
     ProtectedTool,
     wrap_langchain_tool,
+    wrap_langgraph_tools,
+    wrap_llamaindex_tool,
 )
 from actentra.boundary import (
     ActentraError,
@@ -18,6 +23,7 @@ from actentra.boundary import (
     cli_approval_prompt,
     path_resource,
 )
+from actentra.client import ActentraGatewayClient, GatewayClientError, GatewayClientResponse
 from actentra.resources import (
     BundledExample,
     bundled_docs_dir,
@@ -63,6 +69,7 @@ __version__ = get_version()
 
 __all__ = [
     "ActentraError",
+    "ActentraGatewayClient",
     "ActionBlockedError",
     "AnthropicToolAdapter",
     "ApprovalCallback",
@@ -76,7 +83,12 @@ __all__ = [
     "ExecutionResult",
     "ExecutorError",
     "FunctionCallAdapter",
+    "GatewayClientError",
+    "GatewayClientResponse",
+    "GoogleGenAIToolAdapter",
     "LangChainToolWrapper",
+    "LangGraphToolAdapter",
+    "LlamaIndexToolWrapper",
     "LocalFSExecutor",
     "PolicyPack",
     "PolicyValidationError",
@@ -114,4 +126,6 @@ __all__ = [
     "resolve_bundled_example",
     "verify_log",
     "wrap_langchain_tool",
+    "wrap_langgraph_tools",
+    "wrap_llamaindex_tool",
 ]

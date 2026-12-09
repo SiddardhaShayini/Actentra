@@ -56,6 +56,15 @@ actentra examples run mcp_stdio_example
 `default_mcp_tool_mapper` maps common MCP tool names (`read_file`, `list_dir`, `write_file`, `delete_file`, `http_get`, `http_post`, `sql_query`, `run_command`) to Actentra `(tool, verb)` pairs (e.g., `fs.read`, `fs.write`, `http.get`, `sql.execute`, `shell.exec`), and falls back to `mcp.<name>` with resource `mcp:<name>` for unknown tools.
 
 **Limitations:**
-- `MCPStdioProxy` mediates stdio JSON-RPC; HTTP/SSE MCP transports are not currently wrapped by `actentra mcp-proxy`.
+- `MCPStdioProxy` mediates stdio JSON-RPC; use `MCPStreamableHTTPHandler` (`POST /v1/mcp`, `DELETE /v1/mcp`) on `ActentraHTTPServer` for Streamable HTTP (`2025-03-26`) JSON-RPC transport.
 - If a downstream MCP server uses custom argument keys other than `path`/`file_path`/`url`/`query`, supply a custom `tool_mapper` so `resource` is mapped accurately.
 - `MCPStdioProxy` governs calls routed through the proxy; it does not OS-sandbox the downstream MCP server process itself.
+
+---
+
+## 5. MCP Streamable HTTP (`POST /v1/mcp` & `DELETE /v1/mcp`)
+
+Attach `MCPStreamableHTTPHandler` to `create_gateway_server(..., mcp_http_handler=handler)` to mediate MCP Streamable HTTP requests over `ActentraHTTPServer`:
+- **Transport Authentication & Session Binding:** `initialize` issues an `Mcp-Session-Id` bound to the transport-authenticated `CallerContext.effective_principal_id`. Requests or `DELETE /v1/mcp` from a different principal are rejected with `403`.
+- **Fail-Closed Method Allowlist:** Defaults to `{"initialize", "notifications/initialized", "tools/list", "ping"}`; all other unmediated methods return `-32601` unless explicitly allowed.
+- **Same Security Core:** Shares `tools/list` SHA-256 pinning, `inputSchema` validation, and `Boundary.execute_request()` with `MCPStdioProxy`. Server-initiated SSE push streams are not implemented.

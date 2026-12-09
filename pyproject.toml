@@ -41,6 +41,12 @@ Changelog = "https://github.com/SiddardhaShayini/Actentra/blob/main/CHANGELOG.md
 Issues = "https://github.com/SiddardhaShayini/Actentra/issues"
 
 [project.optional-dependencies]
+openai = ["openai>=1.40"]
+anthropic = ["anthropic>=0.34"]
+google-genai = ["google-genai>=1.0"]
+langchain = ["langchain-core>=0.3"]
+langgraph = ["langgraph>=0.2", "langchain-core>=0.3"]
+llamaindex = ["llama-index-core>=0.11"]
 dev = [
     "pytest>=8.0",
     "hypothesis>=6.100",

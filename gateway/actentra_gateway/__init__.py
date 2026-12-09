@@ -20,7 +20,12 @@ from actentra_gateway.isolation import (
     check_tier2_availability,
     select_tier1_sandbox,
 )
-from actentra_gateway.mcp_proxy import MCPStdioProxy, MCPToolMapping, default_mcp_tool_mapper
+from actentra_gateway.mcp_proxy import (
+    MCPStdioProxy,
+    MCPStreamableHTTPHandler,
+    MCPToolMapping,
+    default_mcp_tool_mapper,
+)
 from actentra_gateway.protocol import (
     GATEWAY_PROTOCOL_VERSION,
     GatewayProtocolError,
@@ -38,6 +43,7 @@ __all__ = [
     "HandoffDemoResult",
     "IsolationGuarantees",
     "MCPStdioProxy",
+    "MCPStreamableHTTPHandler",
     "MCPToolMapping",
     "SandboxViolationError",
     "WorkerCapabilityProfile",
