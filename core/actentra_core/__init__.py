@@ -7,6 +7,13 @@ from actentra_core.adapters import (
     AdapterValidationError,
     normalize_adapter_request,
 )
+from actentra_core.audit_export import (
+    AuditExportResult,
+    AuditExportSink,
+    JSONLFileAuditSink,
+    WebhookAuditSink,
+    export_to_sink_safe,
+)
 from actentra_core.budgets import SessionBudgetConfig, SessionBudgetTracker
 from actentra_core.canary import CanaryDiffItem, CanarySummary, run_policy_canary
 from actentra_core.canonicalize import (
@@ -44,6 +51,12 @@ from actentra_core.checkpoints import (
     validate_production_trust_configuration,
     verify_checkpoint,
     write_checkpoint,
+)
+from actentra_core.config import (
+    ConfigValidationError,
+    DeploymentProfile,
+    EnterpriseConfig,
+    validate_startup_config,
 )
 from actentra_core.coordination import (
     CoordinationError,
@@ -86,6 +99,9 @@ from actentra_core.handoffs import (
     generate_handoff_id,
 )
 from actentra_core.identity import (
+    ADMIN_ONLY_ROLES,
+    DEFAULT_TENANT_ID,
+    ROLE_PERMISSIONS,
     AuthAssuranceLevel,
     CallerContext,
     CertificateIdentity,
@@ -94,6 +110,7 @@ from actentra_core.identity import (
     CredentialRevocationRegistry,
     DelegationGrant,
     DelegationRegistry,
+    EnterpriseRole,
     IdentitySecurityError,
     MTLSPrincipalRegistry,
     PrincipalType,
@@ -103,9 +120,13 @@ from actentra_core.identity import (
     issue_signed_delegation_grant,
     issue_signed_principal_token,
     make_local_caller_context,
+    normalize_tenant_id,
     reset_default_delegation_registry,
     reset_default_revocation_registry,
+    resolve_authenticated_tenant_id,
     resolve_http_caller_context,
+    scopes_for_roles,
+    verify_oidc_jwt_rs256,
     verify_signed_delegation_grant,
     verify_signed_principal_token,
 )
@@ -144,6 +165,8 @@ from actentra_core.lifecycle import (
 )
 from actentra_core.observability import (
     OperationalMetrics,
+    emit_operational_event,
+    generate_correlation_id,
     get_global_metrics,
     sanitize_operational_data,
 )
@@ -159,6 +182,8 @@ from actentra_core.observations import (
     generate_verification_id,
 )
 from actentra_core.policy import (
+    POLICY_LIFECYCLE_STATES,
+    POLICY_SCOPE_LEVELS,
     PolicyEngine,
     PolicyPack,
     PolicyRule,
@@ -166,6 +191,8 @@ from actentra_core.policy import (
     PolicyValidationError,
     RateLimit,
     RuleMatch,
+    ScopedPolicyBinding,
+    evaluate_scoped_policies,
     lint_policy,
     load_policy_file,
     load_policy_yaml,
@@ -236,6 +263,11 @@ __all__ = [
     "AdapterRequest",
     "AdapterResponse",
     "AdapterValidationError",
+    "AuditExportResult",
+    "AuditExportSink",
+    "JSONLFileAuditSink",
+    "WebhookAuditSink",
+    "export_to_sink_safe",
     "ActionLifecycleRecord",
     "ActionLifecycleState",
     "ActionSpec",
@@ -253,7 +285,10 @@ __all__ = [
     "CausalTraceNode",
     "CheckpointError",
     "ContradictionDetectedError",
+    "ConfigValidationError",
     "CoordinationError",
+    "DeploymentProfile",
+    "EnterpriseConfig",
     "CrossingAuditItem",
     "CycleDetectedError",
     "DatabaseUnavailableError",
@@ -263,8 +298,16 @@ __all__ = [
     "EvidenceRecord",
     "EvidenceTier",
     "ExpiredHandoffError",
+    "ADMIN_ONLY_ROLES",
     "AuthAssuranceLevel",
     "CallerContext",
+    "DEFAULT_TENANT_ID",
+    "EnterpriseRole",
+    "ROLE_PERMISSIONS",
+    "normalize_tenant_id",
+    "resolve_authenticated_tenant_id",
+    "scopes_for_roles",
+    "verify_oidc_jwt_rs256",
     "CertificateIdentity",
     "CertificatePrincipalBinding",
     "CredentialMetadata",
@@ -286,6 +329,8 @@ __all__ = [
     "MTLSPrincipalRegistry",
     "OperationalMetrics",
     "PrincipalType",
+    "emit_operational_event",
+    "generate_correlation_id",
     "ReconciliationRequiredError",
     "get_default_delegation_registry",
     "get_default_revocation_registry",
@@ -322,11 +367,15 @@ __all__ = [
     "tag_tool_output",
     "validate_provenance_chain",
     "verify_provenance_item_integrity",
+    "POLICY_LIFECYCLE_STATES",
+    "POLICY_SCOPE_LEVELS",
     "PolicyEngine",
     "PolicyPack",
     "PolicyRule",
     "PolicyStore",
     "PolicyValidationError",
+    "ScopedPolicyBinding",
+    "evaluate_scoped_policies",
     "ProvenanceItem",
     "RateLimit",
     "ReceiptError",
@@ -417,6 +466,7 @@ __all__ = [
     "validate_json_schema",
     "validate_lifecycle_transition",
     "validate_production_trust_configuration",
+    "validate_startup_config",
     "validate_schema_definition",
     "verify_checkpoint",
     "verify_ipc_mac",

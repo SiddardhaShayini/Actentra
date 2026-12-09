@@ -12,7 +12,12 @@ from actentra_core.envelope import (
     ProvenanceItem,
     build_envelope,
 )
-from actentra_core.identity import CallerContext
+from actentra_core.identity import (
+    DEFAULT_TENANT_ID,
+    CallerContext,
+    IdentitySecurityError,
+    resolve_authenticated_tenant_id,
+)
 from actentra_core.provenance import (
     ProvenanceError,
     sanitize_caller_provenance,
@@ -102,6 +107,7 @@ _ADAPTER_REQUEST_SCHEMA: dict[str, Any] = {
         "model": {"type": "string", "minLength": 1},
         "idempotency_key": {"type": ["string", "null"]},
         "schema_digest": {"type": ["string", "null"]},
+        "tenant_id": {"type": ["string", "null"]},
     },
 }
 
@@ -145,6 +151,7 @@ class AdapterRequest:
     idempotency_key: str | None = None
     schema_digest: str | None = None
     caller_context: CallerContext | None = None
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -348,6 +355,18 @@ def normalize_adapter_request(
         )
 
     try:
+        eff_tenant = resolve_authenticated_tenant_id(
+            req.caller_context,
+            req.tenant_id,
+            require_explicit=False,
+        )
+    except IdentitySecurityError as exc:
+        raise AdapterValidationError(
+            f"Tenant validation failed: {exc}",
+            code="malformed_input",
+        ) from exc
+
+    try:
         return build_envelope(
             tool=req.tool,
             verb=req.verb,
@@ -361,6 +380,7 @@ def normalize_adapter_request(
             declared_by=req.declared_by,
             provenance=effective_prov,
             idempotency_key=req.idempotency_key,
+            tenant_id=eff_tenant or DEFAULT_TENANT_ID,
         )
     except EnvelopeError as exc:
         raise AdapterValidationError(

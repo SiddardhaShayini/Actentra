@@ -7,6 +7,7 @@ canary simulations, and audit reporting for both the CLI and Local Web UI.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import json
 import math
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from actentra.boundary import ActionBlockedError, Boundary
+from actentra_core.audit_export import AuditExportSink, export_to_sink_safe
 from actentra_core.canonicalize import (
     CanonicalizationError,
     canonicalize_resource,
@@ -33,6 +35,7 @@ from actentra_core.causal import (
 from actentra_core.checkpoints import (
     CheckpointAnchor,
     CheckpointError,
+    KeyRecord,
     KeyRing,
     SecurityProfile,
     SignedCheckpoint,
@@ -71,11 +74,16 @@ from actentra_core.handoffs import (
     build_handoff,
 )
 from actentra_core.identity import (
+    ADMIN_ONLY_ROLES,
+    DEFAULT_TENANT_ID,
     CallerContext,
     DelegationRegistry,
+    EnterpriseRole,
     IdentitySecurityError,
+    PrincipalType,
     get_default_delegation_registry,
     make_local_caller_context,
+    resolve_authenticated_tenant_id,
 )
 from actentra_core.lifecycle import (
     IdempotencyConflictError,
@@ -90,8 +98,13 @@ from actentra_core.observations import (
     build_verification_context,
     compute_verification_context_hash,
 )
-from actentra_core.policy import lint_policy, load_policy_yaml
-from actentra_core.receipts import GENESIS_HASH, SessionRecord, verify_log
+from actentra_core.policy import (
+    POLICY_SCOPE_LEVELS,
+    PolicyValidationError,
+    lint_policy,
+    load_policy_yaml,
+)
+from actentra_core.receipts import GENESIS_HASH, ReceiptError, SessionRecord, verify_log
 from actentra_core.verdict import Decision, Verdict
 from actentra_core.version import get_version
 from actentra_executors.fs import LocalFSExecutor
@@ -274,6 +287,23 @@ class AppServices:
                 f"Principal '{caller_context.principal_id}' lacks '{scope_str}' scope"
             )
 
+    def _resolve_tenant_scope(
+        self,
+        caller_context: CallerContext | None,
+        requested_tenant_id: str | None = None,
+    ) -> str | None:
+        """Resolve effective tenant filter from authenticated CallerContext."""
+        if caller_context is None:
+            return requested_tenant_id
+        if caller_context.is_platform_admin and requested_tenant_id is None:
+            return None
+        return resolve_authenticated_tenant_id(
+            caller_context,
+            requested_tenant_id,
+            require_explicit=self.security_profile
+            in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION),
+        )
+
     # --- 1. Health & Status ---
 
     def get_health(self, *, full_verify: bool = False) -> dict[str, Any]:
@@ -300,8 +330,11 @@ class AppServices:
             full_verify=full_verify,
         )
         anchored_ok = not bool(guarantees["errors"])
+        ready = db_integrity_ok and anchored_ok and not self.boundary.engine.frozen
         return {
             "status": "ok" if (db_integrity_ok and anchored_ok) else "degraded",
+            "ready": ready,
+            "deployment_ha_model": "single_node",
             "db_status": "healthy" if db_integrity_ok else f"corrupt: {db_msg}",
             "db_integrity_ok": db_integrity_ok,
             "policy_id": self.boundary.engine.policy.policy_id,
@@ -317,12 +350,19 @@ class AppServices:
             "audit_guarantees": guarantees,
         }
 
-    def get_metrics(self) -> dict[str, Any]:
+    def get_metrics(
+        self, *, caller_context: CallerContext | None = None
+    ) -> dict[str, Any]:
         """Return operational telemetry, failure counters, and latency measurements."""
-        snapshot = get_global_metrics().snapshot()
+        metrics = get_global_metrics()
+        snapshot = metrics.snapshot()
         db_ok, _ = self.boundary.receipt_store.validate_database_integrity()
         snapshot["storage"]["database_healthy"] = db_ok
-        snapshot["storage"]["database_path"] = str(self.boundary.receipt_store.db_path)
+        if self.security_profile == SecurityProfile.LOCAL_DEV:
+            snapshot["storage"]["database_path"] = str(self.boundary.receipt_store.db_path)
+        if caller_context is not None and caller_context.authenticated:
+            snapshot["tenant_id"] = caller_context.tenant_id
+            snapshot["tenant_counters"] = metrics.snapshot_for_tenant(caller_context.tenant_id)
         return snapshot
 
     # --- 2. Crossing Submission & Lifecycle ---
@@ -512,6 +552,12 @@ class AppServices:
             prov_items.append(ProvenanceItem(source="session", trust="untrusted"))
 
         try:
+            eff_tenant = resolve_authenticated_tenant_id(
+                caller_context,
+                data.get("tenant_id"),
+                require_explicit=self.security_profile
+                in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION),
+            )
             envelope = build_envelope(
                 tool=str(data.get("tool", "")),
                 verb=str(data.get("verb", "other")),
@@ -522,7 +568,16 @@ class AppServices:
                 provenance=prov_items,
                 user_goal=data.get("user_goal"),
                 idempotency_key=data.get("idempotency_key"),
+                tenant_id=eff_tenant or DEFAULT_TENANT_ID,
             )
+        except IdentitySecurityError as exc:
+            return {
+                "verdict": Verdict.HOLD.value,
+                "error": f"Tenant authorization failed: {exc}",
+                "rule_id": "kernel:tenant-unauthorized",
+                "canonical_hash": "sha256:" + ("0" * 64),
+                "risk_tags": [],
+            }
         except EnvelopeError as exc:
             return {
                 "verdict": Verdict.HOLD.value,
@@ -598,6 +653,7 @@ class AppServices:
             canonical_hash=envelope.canonical_hash,
             idempotency_key=envelope.action.idempotency_key,
             initial_state="created",
+            tenant_id=envelope.tenant_id,
         )
 
         # Update session and principal taint tracker if this action is untrusted (Phase 2)
@@ -687,12 +743,15 @@ class AppServices:
                 delegation_grant_id=(
                     caller_context.delegation_grant_id if caller_context else None
                 ),
+                tenant_id=envelope.tenant_id,
             )
             self.boundary.receipt_store.add_pending_approval(
                 envelope=envelope,
                 decision=decision,
                 ttl_seconds=self.approval_ttl_seconds,
                 approval_context_hash=ctx_hash,
+                tenant_id=envelope.tenant_id,
+                requester_id=caller_principal,
             )
             resp["pending_status"] = "pending"
             resp["expires_in_seconds"] = self.approval_ttl_seconds
@@ -1455,8 +1514,11 @@ class AppServices:
     ) -> list[dict[str, Any]]:
         """List pending approvals from SQLite store with scope and object-level authorization."""
         self._require_scope_or_operator(caller_context, "approvals:read", "crossings:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
 
-        records = self.boundary.receipt_store.list_pending_approvals(status=status, limit=limit)
+        records = self.boundary.receipt_store.list_pending_approvals(
+            status=status, limit=limit, tenant_id=tenant_scope
+        )
         results: list[dict[str, Any]] = []
         for r in records:
             d = r.to_dict()
@@ -1491,8 +1553,9 @@ class AppServices:
     ) -> dict[str, Any] | None:
         """Get detail for a specific crossing approval, enforcing object-level authorization."""
         self._require_scope_or_operator(caller_context, "approvals:read", "crossings:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
 
-        r = self.boundary.receipt_store.get_pending_approval(crossing_id)
+        r = self.boundary.receipt_store.get_pending_approval(crossing_id, tenant_id=tenant_scope)
         if r is None:
             return None
         d = r.to_dict()
@@ -1526,7 +1589,8 @@ class AppServices:
     ) -> dict[str, Any] | None:
         """Get lifecycle state and details for a crossing, enforcing authorization."""
         self._require_scope_or_operator(caller_context, "crossings:read", "approvals:read")
-        rec = self.boundary.receipt_store.get_action_lifecycle(crossing_id)
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        rec = self.boundary.receipt_store.get_action_lifecycle(crossing_id, tenant_id=tenant_scope)
         if rec is None:
             return None
         return rec.to_dict()
@@ -1538,7 +1602,10 @@ class AppServices:
     ) -> list[dict[str, Any]]:
         """List historical state transitions for a crossing, enforcing authorization."""
         self._require_scope_or_operator(caller_context, "crossings:read", "approvals:read")
-        transitions = self.boundary.receipt_store.list_action_transitions(crossing_id)
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        transitions = self.boundary.receipt_store.list_action_transitions(
+            crossing_id, tenant_id=tenant_scope
+        )
         return [t.to_dict() for t in transitions]
 
     def get_crossing(
@@ -1548,12 +1615,15 @@ class AppServices:
     ) -> dict[str, Any] | None:
         """Get unified crossing status including lifecycle, approval, and transitions."""
         self._require_scope_or_operator(caller_context, "crossings:read", "approvals:read")
-        lf = self.boundary.receipt_store.get_action_lifecycle(crossing_id)
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        lf = self.boundary.receipt_store.get_action_lifecycle(crossing_id, tenant_id=tenant_scope)
         appr = self.get_pending_approval(crossing_id, caller_context=caller_context)
         if lf is None and appr is None:
             return None
 
-        transitions = self.boundary.receipt_store.list_action_transitions(crossing_id)
+        transitions = self.boundary.receipt_store.list_action_transitions(
+            crossing_id, tenant_id=tenant_scope
+        )
         return {
             "crossing_id": crossing_id,
             "lifecycle": lf.to_dict() if lf is not None else None,
@@ -1585,17 +1655,44 @@ class AppServices:
                     )
                 }
 
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        if (
+            approved
+            and self.security_profile
+            in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION)
+            and caller_context is not None
+            and caller_context.principal_type != PrincipalType.LOCAL_PROCESS
+        ):
+            existing = self.boundary.receipt_store.get_pending_approval(
+                crossing_id, tenant_id=tenant_scope
+            )
+            lf = self.boundary.receipt_store.get_action_lifecycle(
+                crossing_id, tenant_id=tenant_scope
+            )
+            requester = (
+                (existing.requester_id if existing else None)
+                or (lf.principal_id if lf else None)
+            )
+            if requester and requester.lower() == caller_context.authenticated_identity.lower():
+                return {
+                    "error": (
+                        f"Principal '{caller_context.principal_id}' cannot approve their own "
+                        "action (separation of duties)"
+                    )
+                }
+
         res = self.boundary.receipt_store.resolve_pending_approval(
             crossing_id,
             approved=approved,
-            approver_id=caller_context.principal_id if caller_context else None,
+            approver_id=caller_context.authenticated_identity if caller_context else None,
+            tenant_id=tenant_scope,
         )
         if res is None:
             return {
                 "error": f"Pending crossing '{crossing_id}' not found, already resolved, or expired"
             }
 
-        if approved:
+        if approved and res.status == "approved":
             self.boundary.grant_approval(
                 canonical_hash=res.canonical_hash,
                 session_id=res.session_id,
@@ -1611,7 +1708,7 @@ class AppServices:
                     self.boundary.receipt_store.transition_action_state(
                         crossing_id, "approved", actor_id=approver, reason="human_approved"
                     )
-        else:
+        elif not approved:
             approver = caller_context.principal_id if caller_context else "operator"
             cur_lf = self.boundary.receipt_store.get_action_lifecycle(crossing_id)
             if cur_lf and cur_lf.current_state in ("created", "authorized"):
@@ -1621,15 +1718,66 @@ class AppServices:
 
         resp: dict[str, Any] = {
             "crossing_id": crossing_id,
-            "status": "approved" if approved else "rejected",
+            "status": res.status,
             "canonical_hash": res.canonical_hash,
         }
 
-        if approved and execute:
+        if approved and res.status == "approved" and execute:
             exec_res = self.execute_approved_crossing(crossing_id, caller_context=caller_context)
             resp["execution"] = exec_res
 
         return resp
+
+    def revoke_approval(
+        self,
+        crossing_id: str,
+        *,
+        reason: str = "revoked_by_admin",
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Revoke a pending or approved (unconsumed) approval before execution."""
+        self._require_scope_or_operator(caller_context, "approvals:revoke", "approvals:write")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "operator"
+        res = self.boundary.receipt_store.revoke_pending_approval(
+            crossing_id,
+            revoked_by=actor,
+            reason=reason,
+            tenant_id=tenant_scope,
+        )
+        if res is None:
+            return {"error": f"Approval '{crossing_id}' not found, already consumed, or expired"}
+        with self.boundary._lock:
+            self.boundary._approvals.pop((res.session_id, res.canonical_hash), None)
+        cur_lf = self.boundary.receipt_store.get_action_lifecycle(
+            crossing_id, tenant_id=tenant_scope
+        )
+        if cur_lf and cur_lf.current_state in ("created", "authorized", "approved"):
+            self.boundary.receipt_store.transition_action_state(
+                crossing_id, "failed", actor_id=actor, reason=f"approval_revoked:{reason}"
+            )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="approvals:revoke",
+            target_type="approval",
+            target_id=crossing_id,
+            outcome="success",
+            tenant_id=res.tenant_id,
+            details={"reason": reason},
+        )
+        return {"crossing_id": crossing_id, "status": res.status, "revoked": True}
+
+    def list_approval_decisions(
+        self,
+        crossing_id: str,
+        caller_context: CallerContext | None = None,
+    ) -> list[dict[str, Any]]:
+        """List audit history of approval/rejection/revocation decisions for a crossing."""
+        self._require_scope_or_operator(caller_context, "approvals:read", "crossings:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        return self.boundary.receipt_store.list_approval_decisions(
+            crossing_id, tenant_id=tenant_scope
+        )
 
     def execute_approved_crossing(
         self,
@@ -1662,7 +1810,8 @@ class AppServices:
                 "crossing_id": crossing_id,
             }
 
-        p = self.boundary.receipt_store.get_pending_approval(crossing_id)
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        p = self.boundary.receipt_store.get_pending_approval(crossing_id, tenant_id=tenant_scope)
         if p is None:
             return {"error": f"Crossing '{crossing_id}' not found"}
         if p.status != "approved":
@@ -1723,6 +1872,7 @@ class AppServices:
             user_goal=raw_goal,
             declared_by=declared_by_val,
             crossing_id=crossing_id,
+            tenant_id=p.tenant_id,
         )
 
         if envelope.canonical_hash != p.canonical_hash:
@@ -2610,13 +2760,14 @@ class AppServices:
     ) -> dict[str, Any]:
         """Query bounded receipts with pagination and total count."""
         self._require_scope_or_operator(caller_context, "receipts:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
         if (
             caller_context is not None
             and not caller_context.is_trusted_operator
             and not caller_context.has_scope("receipts:read_all")
             and session_id
         ):
-            sess = self.boundary.receipt_store.get_session(session_id)
+            sess = self.boundary.receipt_store.get_session(session_id, tenant_id=tenant_scope)
             auth_id = caller_context.authenticated_identity.lower()
             if sess and sess.principal_id.lower() != auth_id:
                 raise IdentitySecurityError(
@@ -2633,6 +2784,7 @@ class AppServices:
             session_id=session_id,
             record_type=record_type,
             search=search,
+            tenant_id=tenant_scope,
         )
 
         # Object-level filtering for non-operator callers
@@ -2653,6 +2805,17 @@ class AppServices:
                     filtered_records.append(r)
             records = filtered_records
             total = len(records)
+
+        if caller_context is not None and caller_context.authenticated:
+            self._record_admin_audit(
+                caller_context=caller_context,
+                action="audit:query",
+                target_type="receipts",
+                target_id=session_id or "*",
+                outcome="success",
+                tenant_id=tenant_scope or caller_context.tenant_id,
+                details={"returned": len(records)},
+            )
 
         return {
             "records": [r.to_dict() for r in records],
@@ -2740,10 +2903,14 @@ class AppServices:
         checkpoint_anchor: CheckpointAnchor | None = None,
         key_ring: KeyRing | None = None,
     ) -> dict[str, Any]:
-        """Create an exportable offline audit bundle."""
+        """Create a tenant-scoped exportable offline audit bundle."""
         self._require_scope_or_operator(caller_context, "audit:export")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
         vr = verify_log(self.boundary.receipt_store.db_path)
-        records = [r.to_dict() for r in self.boundary.receipt_store.iter_records()]
+        all_records = self.boundary.receipt_store.iter_records()
+        if tenant_scope is not None:
+            all_records = [r for r in all_records if r.tenant_id == tenant_scope]
+        records = [r.to_dict() for r in all_records]
 
         # Collect external checkpoints if anchor is provided or configured
         anchor = checkpoint_anchor or self.checkpoint_anchor
@@ -2763,6 +2930,7 @@ class AppServices:
         bundle = {
             "actentra_version": get_version(),
             "export_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tenant_id": tenant_scope or "all",
             "security_profile": self.security_profile.value,
             "audit_guarantees": guarantees,
             "policy": {
@@ -2801,6 +2969,16 @@ class AppServices:
             with dest.open("w", encoding="utf-8") as fh:
                 json.dump(bundle, fh, indent=2, ensure_ascii=False)
             bundle["exported_file"] = str(dest.resolve())
+        if caller_context is not None and caller_context.authenticated:
+            self._record_admin_audit(
+                caller_context=caller_context,
+                action="audit:export",
+                target_type="audit_bundle",
+                target_id=tenant_scope or "all",
+                outcome="success",
+                tenant_id=tenant_scope or caller_context.tenant_id,
+                details={"record_count": len(records)},
+            )
         return bundle
 
     # --- 8. State Observations (Phase 2) ---
@@ -3517,7 +3695,8 @@ class AppServices:
                 ttl_seconds=ttl_seconds,
                 metadata=metadata,
             )
-            saved = self.boundary.receipt_store.acquire_lease(lease)
+            tenant_scope = self._resolve_tenant_scope(caller_context) or DEFAULT_TENANT_ID
+            saved = self.boundary.receipt_store.acquire_lease(lease, tenant_id=tenant_scope)
             return {"status": "acquired", "lease": saved.to_dict()}
         except ResourceConflictError as exc:
             return {"status": "conflict", "error": str(exc)}
@@ -3567,8 +3746,9 @@ class AppServices:
                     ),
                 }
 
+        tenant_scope = self._resolve_tenant_scope(caller_context)
         released = self.boundary.receipt_store.release_lease(
-            lease_id, owner_agent_id=str(owner_agent_id)
+            lease_id, owner_agent_id=str(owner_agent_id), tenant_id=tenant_scope
         )
         if not released:
             return {"status": "not_found_or_unauthorized", "released": False}
@@ -3581,7 +3761,8 @@ class AppServices:
     ) -> dict[str, Any] | None:
         """Get detail for a specific resource lease."""
         self._require_scope_or_operator(caller_context, "leases:read")
-        lease = self.boundary.receipt_store.get_lease(lease_id)
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        lease = self.boundary.receipt_store.get_lease(lease_id, tenant_id=tenant_scope)
         return lease.to_dict() if lease is not None else None
 
     def list_resource_leases(
@@ -3603,12 +3784,14 @@ class AppServices:
             and not caller_context.is_agent_allowed(owner_agent_id)
         ):
             return []
+        tenant_scope = self._resolve_tenant_scope(caller_context)
         leases = self.boundary.receipt_store.list_leases(
             resource=resource,
             owner_agent_id=owner_agent_id,
             status=status,
             limit=limit,
             offset=offset,
+            tenant_id=tenant_scope,
         )
         return [lease_obj.to_dict() for lease_obj in leases]
 
@@ -3798,6 +3981,7 @@ class AppServices:
             session_id = f"sess-{uuid.uuid4().hex[:16]}"
 
         policy_version = self.boundary.engine.policy.policy_version
+        tenant_scope = self._resolve_tenant_scope(caller_context) or DEFAULT_TENANT_ID
         rec = self.boundary.receipt_store.create_session(
             session_id=session_id,
             principal_id=target_principal,
@@ -3805,6 +3989,7 @@ class AppServices:
             policy_version=policy_version,
             ttl_seconds=ttl_seconds,
             metadata=metadata,
+            tenant_id=tenant_scope,
         )
         return rec.to_dict()
 
@@ -3815,7 +4000,8 @@ class AppServices:
     ) -> dict[str, Any] | None:
         """Fetch session detail by session_id, enforcing ownership check."""
         self._require_scope_or_operator(caller_context, "sessions:read")
-        rec = self.boundary.receipt_store.get_session(session_id)
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        rec = self.boundary.receipt_store.get_session(session_id, tenant_id=tenant_scope)
         if rec is None:
             return None
 
@@ -3843,11 +4029,13 @@ class AppServices:
         if caller_context is not None and not caller_context.is_trusted_operator:
             principal_id = caller_context.authenticated_identity
 
+        tenant_scope = self._resolve_tenant_scope(caller_context)
         records = self.boundary.receipt_store.list_sessions(
             principal_id=principal_id,
             status=status,
             limit=limit,
             offset=offset,
+            tenant_id=tenant_scope,
         )
         return [r.to_dict() for r in records]
 
@@ -3858,8 +4046,9 @@ class AppServices:
     ) -> bool:
         """Revoke a session."""
         self._require_scope_or_operator(caller_context, "sessions:revoke")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
         if caller_context is not None and not caller_context.is_trusted_operator:
-            existing = self.boundary.receipt_store.get_session(session_id)
+            existing = self.boundary.receipt_store.get_session(session_id, tenant_id=tenant_scope)
             if (
                 existing
                 and existing.principal_id.lower() != caller_context.authenticated_identity.lower()
@@ -3869,18 +4058,629 @@ class AppServices:
                     f"'{session_id}' owned by '{existing.principal_id}'"
                 )
 
-        return self.boundary.receipt_store.revoke_session(session_id)
+        return self.boundary.receipt_store.revoke_session(session_id, tenant_id=tenant_scope)
 
     def freeze(self, caller_context: CallerContext | None = None) -> None:
         """Freeze the boundary engine to block new crossings."""
         self._require_scope_or_operator(caller_context, "system:freeze")
         self.boundary.freeze()
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="system:freeze",
+            target_type="engine",
+            target_id="boundary",
+            outcome="success",
+        )
 
     def unfreeze(self, caller_context: CallerContext | None = None) -> None:
         """Unfreeze the boundary engine."""
         self._require_scope_or_operator(caller_context, "system:unfreeze")
         self.boundary.unfreeze()
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="system:unfreeze",
+            target_type="engine",
+            target_id="boundary",
+            outcome="success",
+        )
 
     def is_frozen(self) -> bool:
         """Check if boundary engine is frozen."""
         return self.boundary.is_frozen
+
+    # --- 15. Enterprise RBAC & Administrative Governance ---
+
+    def _record_admin_audit(
+        self,
+        *,
+        caller_context: CallerContext | None,
+        action: str,
+        target_type: str,
+        target_id: str,
+        outcome: str,
+        tenant_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        actor_id = caller_context.authenticated_identity if caller_context else "local_operator"
+        actor_type = caller_context.principal_type.value if caller_context else "local_process"
+        eff_tenant = tenant_id or (
+            caller_context.tenant_id if caller_context else DEFAULT_TENANT_ID
+        )
+        self.boundary.receipt_store.record_admin_audit_event(
+            tenant_id=eff_tenant,
+            actor_principal_id=actor_id,
+            actor_principal_type=actor_type,
+            action=action,
+            target_type=target_type,
+            target_id=target_id,
+            outcome=outcome,
+            details=details,
+        )
+
+    def assign_role(
+        self,
+        *,
+        principal_id: str,
+        role: EnterpriseRole | str,
+        target_principal_type: PrincipalType = PrincipalType.HUMAN_OPERATOR,
+        tenant_id: str | None = None,
+        expires_at: float | None = None,
+        reason: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Assign an EnterpriseRole to a principal with strict authorization and SoD."""
+        self._require_scope_or_operator(caller_context, "roles:assign")
+        if caller_context is not None and not caller_context.is_admin_principal:
+            raise IdentitySecurityError(
+                f"Principal '{caller_context.principal_id}' of type "
+                f"'{caller_context.principal_type.value}' cannot perform role administration"
+            )
+        try:
+            role_enum = (
+                role
+                if isinstance(role, EnterpriseRole)
+                else EnterpriseRole(str(role).strip().lower())
+            )
+        except ValueError as exc:
+            raise IdentitySecurityError(f"Unknown enterprise role: {role!r}") from exc
+
+        eff_tenant = (
+            self._resolve_tenant_scope(caller_context, tenant_id) or DEFAULT_TENANT_ID
+        )
+        clean_target = principal_id.strip()
+        if not clean_target:
+            raise IdentitySecurityError("Target principal_id cannot be empty")
+
+        if (
+            caller_context is not None
+            and clean_target.lower() == caller_context.authenticated_identity.lower()
+        ):
+            self._record_admin_audit(
+                caller_context=caller_context,
+                action="roles:assign",
+                target_type="principal",
+                target_id=clean_target,
+                outcome="denied_self_escalation",
+                tenant_id=eff_tenant,
+                details={"role": role_enum.value},
+            )
+            raise IdentitySecurityError("Self-privilege escalation is prohibited")
+
+        if role_enum in ADMIN_ONLY_ROLES and target_principal_type in (
+            PrincipalType.AUTHENTICATED_AGENT,
+            PrincipalType.DELEGATED_AGENT,
+            PrincipalType.UNAUTHENTICATED_CALLER,
+        ):
+            raise IdentitySecurityError(
+                f"Administrative role '{role_enum.value}' cannot be assigned to "
+                f"principal type '{target_principal_type.value}'"
+            )
+
+        if (
+            role_enum == EnterpriseRole.SECURITY_ADMIN
+            and caller_context is not None
+            and not caller_context.is_platform_admin
+            and not caller_context.has_role(EnterpriseRole.SECURITY_ADMIN)
+            and "system:admin" not in caller_context.scopes
+            and "*" not in caller_context.scopes
+        ):
+            raise IdentitySecurityError(
+                "Assigning 'security_admin' requires 'security_admin', 'system:admin', "
+                "or 'platform:admin'"
+            )
+
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        rec = self.boundary.receipt_store.assign_role(
+            principal_id=clean_target,
+            role=role_enum.value,
+            tenant_id=eff_tenant,
+            granted_by=actor,
+            expires_at=expires_at,
+            reason=reason,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="roles:assign",
+            target_type="role_assignment",
+            target_id=rec["assignment_id"],
+            outcome="success",
+            tenant_id=eff_tenant,
+            details={"principal_id": clean_target, "role": role_enum.value},
+        )
+        return rec
+
+    def revoke_role(
+        self,
+        *,
+        assignment_id: str | None = None,
+        principal_id: str | None = None,
+        role: EnterpriseRole | str | None = None,
+        tenant_id: str | None = None,
+        reason: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Revoke active role assignment(s) within tenant scope."""
+        self._require_scope_or_operator(caller_context, "roles:revoke")
+        if caller_context is not None and not caller_context.is_admin_principal:
+            raise IdentitySecurityError(
+                f"Principal '{caller_context.principal_id}' cannot perform role revocation"
+            )
+        eff_tenant = self._resolve_tenant_scope(caller_context, tenant_id)
+        role_str = (
+            role.value
+            if isinstance(role, EnterpriseRole)
+            else (str(role).strip().lower() if role is not None else None)
+        )
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        count = self.boundary.receipt_store.revoke_role(
+            assignment_id=assignment_id,
+            principal_id=principal_id,
+            role=role_str,
+            tenant_id=eff_tenant,
+            revoked_by=actor,
+            reason=reason,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="roles:revoke",
+            target_type="role_assignment",
+            target_id=assignment_id or (principal_id or ""),
+            outcome="success" if count > 0 else "not_found",
+            tenant_id=eff_tenant,
+            details={"revoked_count": count, "role": role_str},
+        )
+        return {"revoked_count": count}
+
+    def list_role_assignments(
+        self,
+        *,
+        principal_id: str | None = None,
+        include_revoked: bool = False,
+        limit: int = 100,
+        caller_context: CallerContext | None = None,
+    ) -> list[dict[str, Any]]:
+        """List tenant-scoped role assignments."""
+        self._require_scope_or_operator(caller_context, "roles:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        return self.boundary.receipt_store.list_role_assignments(
+            principal_id=principal_id,
+            tenant_id=tenant_scope,
+            include_revoked=include_revoked,
+            limit=limit,
+        )
+
+    def list_admin_audit_events(
+        self,
+        *,
+        action: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        caller_context: CallerContext | None = None,
+    ) -> list[dict[str, Any]]:
+        """List tenant-scoped administrative audit events."""
+        self._require_scope_or_operator(caller_context, "admin:audit:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        return self.boundary.receipt_store.list_admin_audit_events(
+            tenant_id=tenant_scope,
+            action=action,
+            limit=limit,
+            offset=offset,
+        )
+
+    # --- 16. Policy Lifecycle Governance ---
+
+    def create_policy_draft(
+        self,
+        *,
+        yaml_text: str,
+        policy_id: str | None = None,
+        scope_level: str = "tenant",
+        scope_target: str = "*",
+        reason: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Create an immutable policy draft (never active until validated, approved, activated)."""
+        self._require_scope_or_operator(caller_context, "policies:write")
+        if scope_level not in POLICY_SCOPE_LEVELS:
+            raise PolicyValidationError(
+                f"Invalid scope_level {scope_level!r}; expected one of {POLICY_SCOPE_LEVELS}"
+            )
+        tenant_scope = self._resolve_tenant_scope(caller_context) or DEFAULT_TENANT_ID
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        eff_pid = policy_id
+        if not eff_pid:
+            # Best-effort extraction of policy_id from YAML if present; fallback to generated
+            try:
+                parsed = load_policy_yaml(yaml_text)
+                eff_pid = parsed.policy_id
+            except Exception:
+                eff_pid = f"pol_{uuid.uuid4().hex[:8]}"
+        digest = "sha256:" + hashlib.sha256(yaml_text.encode("utf-8")).hexdigest()
+        rec = self.boundary.receipt_store.create_policy_version(
+            policy_id=eff_pid,
+            yaml_text=yaml_text,
+            content_sha256=digest,
+            tenant_id=tenant_scope,
+            scope_level=scope_level,
+            scope_target=scope_target,
+            created_by=actor,
+            reason=reason,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="policies:draft",
+            target_type="policy_version",
+            target_id=rec["version_id"],
+            outcome="success",
+            tenant_id=tenant_scope,
+            details={"policy_id": eff_pid, "version_num": rec["version_num"]},
+        )
+        return rec
+
+    def validate_policy_draft(
+        self,
+        version_id: str,
+        *,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Validate a policy draft against deterministic schema rules before submission."""
+        self._require_scope_or_operator(caller_context, "policies:write", "policies:lint")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        rec = self.boundary.receipt_store.get_policy_version(version_id, tenant_id=tenant_scope)
+        if rec is None:
+            raise ReceiptError(f"Policy version '{version_id}' not found")
+        pack = load_policy_yaml(rec["yaml_text"])
+        warnings = lint_policy(pack)
+        updated = self.boundary.receipt_store.transition_policy_version(
+            version_id,
+            to_status="validated",
+            actor_id=actor,
+            tenant_id=tenant_scope,
+        )
+        updated["lint_warnings"] = warnings
+        return updated
+
+    def submit_policy_for_approval(
+        self,
+        version_id: str,
+        *,
+        reason: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Submit a validated policy version for security approval."""
+        self._require_scope_or_operator(caller_context, "policies:submit", "policies:write")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        updated = self.boundary.receipt_store.transition_policy_version(
+            version_id,
+            to_status="pending_approval",
+            actor_id=actor,
+            tenant_id=tenant_scope,
+            reason=reason,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="policies:submit",
+            target_type="policy_version",
+            target_id=version_id,
+            outcome="success",
+            tenant_id=updated["tenant_id"],
+        )
+        return updated
+
+    def approve_policy_version(
+        self,
+        version_id: str,
+        *,
+        reason: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Approve a pending policy version, enforcing SoD in pilot/production profiles."""
+        self._require_scope_or_operator(caller_context, "policies:approve")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        rec = self.boundary.receipt_store.get_policy_version(version_id, tenant_id=tenant_scope)
+        if rec is None:
+            raise ReceiptError(f"Policy version '{version_id}' not found")
+        if (
+            self.security_profile
+            in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION)
+            and caller_context is not None
+            and rec["created_by"].lower() == actor.lower()
+        ):
+            self._record_admin_audit(
+                caller_context=caller_context,
+                action="policies:approve",
+                target_type="policy_version",
+                target_id=version_id,
+                outcome="denied_sod",
+                tenant_id=rec["tenant_id"],
+            )
+            raise IdentitySecurityError(
+                "Policy author cannot approve their own policy version (separation of duties)"
+            )
+        updated = self.boundary.receipt_store.transition_policy_version(
+            version_id,
+            to_status="approved",
+            actor_id=actor,
+            tenant_id=tenant_scope,
+            reason=reason,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="policies:approve",
+            target_type="policy_version",
+            target_id=version_id,
+            outcome="success",
+            tenant_id=updated["tenant_id"],
+        )
+        return updated
+
+    def activate_policy_version(
+        self,
+        version_id: str,
+        *,
+        expected_active_version_num: int | None = None,
+        reason: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Activate an approved policy version with optimistic concurrency protection."""
+        self._require_scope_or_operator(caller_context, "policies:activate")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        updated = self.boundary.receipt_store.transition_policy_version(
+            version_id,
+            to_status="active",
+            actor_id=actor,
+            tenant_id=tenant_scope,
+            expected_active_version_num=expected_active_version_num,
+            reason=reason,
+        )
+        if updated["scope_level"] == "tenant" and updated["scope_target"] == "*":
+            self.boundary.reload_policy(load_policy_yaml(updated["yaml_text"]))
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="policies:activate",
+            target_type="policy_version",
+            target_id=version_id,
+            outcome="success",
+            tenant_id=updated["tenant_id"],
+            details={"version_num": updated["version_num"]},
+        )
+        return updated
+
+    def rollback_policy_version(
+        self,
+        target_version_id: str,
+        *,
+        expected_active_version_num: int | None = None,
+        reason: str = "rollback",
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Safely roll back to a previously approved/retired (non-unsafe) policy version."""
+        self._require_scope_or_operator(caller_context, "policies:rollback")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        rec = self.boundary.receipt_store.get_policy_version(
+            target_version_id, tenant_id=tenant_scope
+        )
+        if rec is None:
+            raise ReceiptError(f"Policy version '{target_version_id}' not found")
+        if rec["status"] not in ("retired", "rolled_back", "approved"):
+            raise ReceiptError(
+                f"Cannot roll back to policy version '{target_version_id}' "
+                f"in status {rec['status']!r}"
+            )
+        updated = self.boundary.receipt_store.transition_policy_version(
+            target_version_id,
+            to_status="active",
+            actor_id=actor,
+            tenant_id=tenant_scope,
+            expected_active_version_num=expected_active_version_num,
+            reason=reason,
+        )
+        if updated["scope_level"] == "tenant" and updated["scope_target"] == "*":
+            self.boundary.reload_policy(load_policy_yaml(updated["yaml_text"]))
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="policies:rollback",
+            target_type="policy_version",
+            target_id=target_version_id,
+            outcome="success",
+            tenant_id=updated["tenant_id"],
+            details={"version_num": updated["version_num"], "reason": reason},
+        )
+        return updated
+
+    def mark_policy_unsafe(
+        self,
+        version_id: str,
+        *,
+        reason: str,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Mark a policy version unsafe so it can never be activated or rolled back to."""
+        self._require_scope_or_operator(caller_context, "policies:rollback", "policies:approve")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        updated = self.boundary.receipt_store.transition_policy_version(
+            version_id,
+            to_status="unsafe",
+            actor_id=actor,
+            tenant_id=tenant_scope,
+            reason=reason,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="policies:mark_unsafe",
+            target_type="policy_version",
+            target_id=version_id,
+            outcome="success",
+            tenant_id=updated["tenant_id"],
+            details={"reason": reason},
+        )
+        return updated
+
+    def list_policy_versions(
+        self,
+        *,
+        policy_id: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        caller_context: CallerContext | None = None,
+    ) -> list[dict[str, Any]]:
+        """List tenant-scoped policy versions."""
+        self._require_scope_or_operator(caller_context, "policies:read")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        return self.boundary.receipt_store.list_policy_versions(
+            tenant_id=tenant_scope,
+            policy_id=policy_id,
+            status=status,
+            limit=limit,
+        )
+
+    # --- 17. Retention, External Audit Export & Key Rotation ---
+
+    def set_retention_policy(
+        self,
+        *,
+        min_retention_days: int = 90,
+        legal_hold: bool = False,
+        tenant_id: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Configure tenant audit retention and legal hold settings."""
+        self._require_scope_or_operator(caller_context, "audit:retention", "system:admin")
+        eff_tenant = self._resolve_tenant_scope(caller_context, tenant_id) or DEFAULT_TENANT_ID
+        actor = caller_context.authenticated_identity if caller_context else "local_operator"
+        pol = self.boundary.receipt_store.set_retention_policy(
+            eff_tenant,
+            min_retention_days=min_retention_days,
+            legal_hold=legal_hold,
+            updated_by=actor,
+        )
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="audit:retention:update",
+            target_type="retention_policy",
+            target_id=eff_tenant,
+            outcome="success",
+            tenant_id=eff_tenant,
+            details={"min_retention_days": min_retention_days, "legal_hold": legal_hold},
+        )
+        return pol
+
+    def get_retention_policy(
+        self,
+        *,
+        tenant_id: str | None = None,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Get tenant audit retention policy."""
+        self._require_scope_or_operator(caller_context, "audit:verify", "receipts:read")
+        eff_tenant = self._resolve_tenant_scope(caller_context, tenant_id) or DEFAULT_TENANT_ID
+        return self.boundary.receipt_store.get_retention_policy(eff_tenant)
+
+    def export_audit_to_sink(
+        self,
+        sink: AuditExportSink,
+        *,
+        limit: int = 200,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Export tenant-scoped receipts to an AuditExportSink without failing execution."""
+        self._require_scope_or_operator(caller_context, "audit:export")
+        tenant_scope = self._resolve_tenant_scope(caller_context)
+        records, _ = self.boundary.receipt_store.query_records(
+            limit=limit, tenant_id=tenant_scope
+        )
+        events = [r.to_dict() for r in records]
+        res = export_to_sink_safe(sink, events)
+        if caller_context is not None and caller_context.authenticated:
+            self._record_admin_audit(
+                caller_context=caller_context,
+                action="audit:sink_export",
+                target_type="audit_sink",
+                target_id=type(sink).__name__,
+                outcome="success" if res.ok else "failed",
+                tenant_id=tenant_scope or caller_context.tenant_id,
+                details=res.to_dict(),
+            )
+        return res.to_dict()
+
+    def rotate_signing_key(
+        self,
+        *,
+        new_key_id: str,
+        public_key_pem: bytes | str,
+        retire_existing: bool = True,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Rotate the active Ed25519 checkpoint signing key in the KeyRing."""
+        self._require_scope_or_operator(caller_context, "keys:rotate")
+        if self.key_ring is None:
+            raise CheckpointError("No KeyRing configured on AppServices")
+        pem_str = (
+            public_key_pem.decode("utf-8")
+            if isinstance(public_key_pem, bytes)
+            else public_key_pem
+        )
+        rec = KeyRecord(
+            key_id=new_key_id.strip(),
+            public_key_pem=pem_str,
+            status="active",
+            valid_from=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
+        self.key_ring.rotate_key(rec, retire_existing=retire_existing)
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="keys:rotate",
+            target_type="key_ring",
+            target_id=new_key_id.strip(),
+            outcome="success",
+            details={"retire_existing": retire_existing},
+        )
+        return self.key_ring.to_dict()
+
+    def revoke_signing_key(
+        self,
+        *,
+        key_id: str,
+        reason: str,
+        caller_context: CallerContext | None = None,
+    ) -> dict[str, Any]:
+        """Revoke a compromised or retired signing key in the KeyRing."""
+        self._require_scope_or_operator(caller_context, "keys:rotate")
+        if self.key_ring is None:
+            raise CheckpointError("No KeyRing configured on AppServices")
+        self.key_ring.revoke_key(key_id, reason=reason)
+        self._record_admin_audit(
+            caller_context=caller_context,
+            action="keys:revoke",
+            target_type="key_ring",
+            target_id=key_id,
+            outcome="success",
+            details={"reason": reason},
+        )
+        return self.key_ring.to_dict()

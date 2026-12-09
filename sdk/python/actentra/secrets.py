@@ -7,18 +7,56 @@ via ``DPAPISecretsStore`` and injected only at execution time.
 
 from __future__ import annotations
 
+import abc
 import base64
 import ctypes
 import json
 import os
 import sys
+import threading
+import time
 from ctypes import wintypes
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 
 class SecretsError(RuntimeError):
     """Raised when a secret cannot be retrieved, protected, or stored."""
+
+
+@dataclass(frozen=True, slots=True)
+class SecretMetadata:
+    """Non-secret lifecycle and scope metadata for a managed credential."""
+
+    name: str
+    tenant_id: str = "default"
+    allowed_tools: tuple[str, ...] = ("*",)
+    expires_at: float | None = None
+    revoked: bool = False
+    version: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "tenant_id": self.tenant_id,
+            "allowed_tools": list(self.allowed_tools),
+            "expires_at": self.expires_at,
+            "revoked": self.revoked,
+            "version": self.version,
+        }
+
+
+class SecretProvider(abc.ABC):
+    """Optional external secret-management provider interface."""
+
+    @abc.abstractmethod
+    def get_secret(self, name: str) -> str:
+        """Retrieve a secret value by name or raise SecretsError."""
+
+    @abc.abstractmethod
+    def list_names(self) -> tuple[str, ...]:
+        """List available secret names (never values)."""
 
 
 if TYPE_CHECKING or sys.platform == "win32":
@@ -111,16 +149,21 @@ class SecretsBroker:
         *,
         env_prefix: str | None = None,
         dpapi_store_path: str | Path | None = None,
+        external_provider: SecretProvider | None = None,
     ) -> None:
+        self._lock = threading.Lock()
         self._secrets: dict[str, str] = {}
+        self._metadata: dict[str, SecretMetadata] = {}
         self._env_prefix = env_prefix
         self._dpapi_path = Path(dpapi_store_path) if dpapi_store_path is not None else None
+        self._external_provider = external_provider
 
         if self._dpapi_path is not None and self._dpapi_path.exists():
             self._load_dpapi_file()
         if initial:
             for k, v in initial.items():
                 self._secrets[k] = v
+                self._metadata[k] = SecretMetadata(name=k)
 
     def _load_dpapi_file(self) -> None:
         assert self._dpapi_path is not None
@@ -145,23 +188,132 @@ class SecretsBroker:
         }
         self._dpapi_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    def set_secret(self, name: str, value: str, *, persist: bool = True) -> None:
-        """Store a named secret (and persist encrypted with DPAPI if configured)."""
+    def set_secret(
+        self,
+        name: str,
+        value: str,
+        *,
+        persist: bool = True,
+        tenant_id: str = "default",
+        ttl_seconds: float | None = None,
+        allowed_tools: tuple[str, ...] = ("*",),
+    ) -> SecretMetadata:
+        """Store a named secret with optional tenant/tool scope and TTL."""
         if not name or not value:
             raise SecretsError("Secret name and value must be non-empty")
-        self._secrets[name] = value
-        if persist and self._dpapi_path is not None:
-            self._save_dpapi_file()
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise SecretsError("ttl_seconds must be positive")
+        expires_at = (time.time() + float(ttl_seconds)) if ttl_seconds is not None else None
+        with self._lock:
+            prev = self._metadata.get(name)
+            version = (prev.version + 1) if prev is not None else 1
+            meta = SecretMetadata(
+                name=name,
+                tenant_id=tenant_id.strip() or "default",
+                allowed_tools=tuple(allowed_tools) or ("*",),
+                expires_at=expires_at,
+                revoked=False,
+                version=version,
+            )
+            self._secrets[name] = value
+            self._metadata[name] = meta
+            if persist and self._dpapi_path is not None:
+                self._save_dpapi_file()
+            return meta
 
-    def get_secret(self, name: str) -> str:
-        """Retrieve a secret for executor injection (never expose to agent/envelopes)."""
-        if name in self._secrets:
-            return self._secrets[name]
-        if self._env_prefix is not None:
-            env_val = os.environ.get(f"{self._env_prefix}{name}")
-            if env_val:
-                self._secrets[name] = env_val
-                return env_val
+    def rotate_secret(
+        self,
+        name: str,
+        new_value: str,
+        *,
+        persist: bool = True,
+        ttl_seconds: float | None = None,
+    ) -> SecretMetadata:
+        """Rotate an existing secret to a new value, incrementing its version."""
+        if not name or not new_value:
+            raise SecretsError("Secret name and value must be non-empty")
+        with self._lock:
+            prev = self._metadata.get(name)
+            tenant_id = prev.tenant_id if prev is not None else "default"
+            allowed_tools = prev.allowed_tools if prev is not None else ("*",)
+            version = (prev.version + 1) if prev is not None else 1
+            expires_at = (time.time() + float(ttl_seconds)) if ttl_seconds is not None else None
+            meta = SecretMetadata(
+                name=name,
+                tenant_id=tenant_id,
+                allowed_tools=allowed_tools,
+                expires_at=expires_at,
+                revoked=False,
+                version=version,
+            )
+            self._secrets[name] = new_value
+            self._metadata[name] = meta
+            if persist and self._dpapi_path is not None:
+                self._save_dpapi_file()
+            return meta
+
+    def revoke_secret(self, name: str) -> bool:
+        """Revoke a secret so future retrievals fail closed."""
+        with self._lock:
+            prev = self._metadata.get(name)
+            if prev is None and name not in self._secrets:
+                return False
+            base = prev or SecretMetadata(name=name)
+            self._metadata[name] = SecretMetadata(
+                name=base.name,
+                tenant_id=base.tenant_id,
+                allowed_tools=base.allowed_tools,
+                expires_at=base.expires_at,
+                revoked=True,
+                version=base.version,
+            )
+            self._secrets.pop(name, None)
+            return True
+
+    def get_metadata(self, name: str) -> SecretMetadata | None:
+        """Return non-secret metadata for a credential."""
+        with self._lock:
+            return self._metadata.get(name)
+
+    def get_secret(
+        self,
+        name: str,
+        *,
+        tenant_id: str | None = None,
+        tool: str | None = None,
+        at_time: float | None = None,
+    ) -> str:
+        """Retrieve a secret for executor injection, enforcing expiry, revocation, and scope."""
+        now = at_time if at_time is not None else time.time()
+        with self._lock:
+            meta = self._metadata.get(name)
+            if meta is not None:
+                if meta.revoked:
+                    raise SecretsError(f"Secret {name!r} has been revoked")
+                if meta.expires_at is not None and now > meta.expires_at:
+                    raise SecretsError(f"Secret {name!r} has expired")
+                if tenant_id is not None and meta.tenant_id != tenant_id:
+                    raise SecretsError(
+                        f"Secret {name!r} is not authorized for tenant '{tenant_id}'"
+                    )
+                if (
+                    tool is not None
+                    and "*" not in meta.allowed_tools
+                    and tool.strip().lower() not in {t.lower() for t in meta.allowed_tools}
+                ):
+                    raise SecretsError(
+                        f"Secret {name!r} is not authorized for tool '{tool}'"
+                    )
+            if name in self._secrets:
+                return self._secrets[name]
+            if self._env_prefix is not None:
+                env_val = os.environ.get(f"{self._env_prefix}{name}")
+                if env_val:
+                    self._secrets[name] = env_val
+                    self._metadata.setdefault(name, SecretMetadata(name=name))
+                    return env_val
+            if self._external_provider is not None:
+                return self._external_provider.get_secret(name)
         raise SecretsError(f"Secret not found: {name!r}")
 
     def list_names(self) -> tuple[str, ...]:

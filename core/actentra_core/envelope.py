@@ -166,6 +166,7 @@ class ActionEnvelope:
     ts: str
     intent: IntentInfo | None = None
     provenance: tuple[ProvenanceItem, ...] = ()
+    tenant_id: str = "default"
 
     @property
     def max_taint(self) -> str:
@@ -195,6 +196,8 @@ class ActionEnvelope:
         }
         if self.intent is not None:
             data["intent"] = self.intent.to_dict()
+        if self.tenant_id != "default":
+            data["tenant_id"] = self.tenant_id
         return data
 
 
@@ -237,6 +240,7 @@ def compute_approval_context_hash(
     initiating_principal_id: str | None = None,
     delegating_principal_id: str | None = None,
     delegation_grant_id: str | None = None,
+    tenant_id: str | None = None,
 ) -> str:
     """Compute versioned canonical SHA-256 hash of security-relevant approval context.
 
@@ -266,6 +270,11 @@ def compute_approval_context_hash(
             eff_taint = "trusted"
         eff_intent = intent
 
+    eff_tenant = (
+        tenant_id
+        if tenant_id is not None
+        else (envelope.tenant_id if envelope is not None else "default")
+    )
     has_identity_binding = any(
         val is not None
         for val in (
@@ -275,7 +284,7 @@ def compute_approval_context_hash(
             delegating_principal_id,
             delegation_grant_id,
         )
-    )
+    ) or (eff_tenant != "default")
     if has_identity_binding:
         payload: dict[str, Any] = {
             "approval_context_version": "2",
@@ -290,6 +299,8 @@ def compute_approval_context_hash(
             "delegating_principal_id": delegating_principal_id,
             "delegation_grant_id": delegation_grant_id,
         }
+        if eff_tenant != "default":
+            payload["tenant_id"] = eff_tenant
     else:
         payload = {
             "approval_context_version": "1",
@@ -318,6 +329,7 @@ def build_envelope(
     idempotency_key: str | None = None,
     crossing_id: str | None = None,
     ts: str | None = None,
+    tenant_id: str = "default",
 ) -> ActionEnvelope:
     """Validate, canonicalize, and hash an incoming tool call into an ActionEnvelope."""
     try:
@@ -381,6 +393,10 @@ def build_envelope(
         action=action,
     )
 
+    clean_tenant = canonicalize_unicode(tenant_id).strip() if tenant_id else "default"
+    if not clean_tenant:
+        raise EnvelopeError("tenant_id must be non-empty")
+
     return ActionEnvelope(
         envelope_version=envelope_version,
         crossing_id=crossing_id or generate_crossing_id(),
@@ -391,4 +407,5 @@ def build_envelope(
         ts=ts or utc_now_iso(),
         intent=intent_obj,
         provenance=prov_tuple,
+        tenant_id=clean_tenant,
     )

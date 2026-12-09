@@ -95,6 +95,7 @@ def _reconstruct_envelope(raw: dict[str, Any]) -> ActionEnvelope:
         ts=str(raw["ts"]),
         intent=intent_obj,
         provenance=prov_tuple,
+        tenant_id=str(raw.get("tenant_id") or "default"),
     )
 
 
@@ -175,11 +176,17 @@ class WorkerRuntime:
             initiating_principal_id=sec_ctx.get("initiating_principal_id"),
             delegating_principal_id=sec_ctx.get("delegating_principal_id"),
             delegation_grant_id=sec_ctx.get("delegation_grant_id"),
+            tenant_id=sec_ctx.get("tenant_id", envelope.tenant_id),
         )
         if recomputed_ctx_hash != req.approval_context_hash:
             raise IPCAuthError("Worker rejected request: approval_context_hash mismatch")
 
         if sec_ctx:
+            if (
+                "tenant_id" in sec_ctx
+                and sec_ctx["tenant_id"] != envelope.tenant_id
+            ):
+                raise IPCAuthError("Worker rejected request: tenant_id mismatch")
             if (
                 "max_taint" in sec_ctx
                 and sec_ctx["max_taint"] != envelope.max_taint

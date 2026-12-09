@@ -34,6 +34,10 @@ from actentra_core.ipc import (
     validate_and_decode_worker_response,
     write_framed_message,
 )
+from actentra_core.observability import (
+    emit_operational_event,
+    generate_correlation_id,
+)
 from actentra_core.observations import build_observation
 from actentra_core.provenance import compute_provenance_digest
 from actentra_core.verdict import Decision, Verdict
@@ -489,11 +493,26 @@ class ExecutionBroker:
                     "rule_id": "broker:os-isolation-unavailable",
                 }
 
+            corr_id = (
+                str(envelope.action.params.get("_correlation_id"))
+                if isinstance(envelope.action.params, dict)
+                and "_correlation_id" in envelope.action.params
+                else generate_correlation_id()
+            )
             now_ts = time.time()
             sec_ctx: dict[str, Any] = {
                 "max_taint": envelope.max_taint,
                 "provenance_digest": compute_provenance_digest(envelope.provenance),
+                "tenant_id": envelope.tenant_id,
+                "correlation_id": corr_id,
             }
+            emit_operational_event(
+                "broker.worker_dispatch",
+                correlation_id=corr_id,
+                tenant_id=envelope.tenant_id,
+                crossing_id=envelope.crossing_id,
+                tool=envelope.action.tool,
+            )
             if caller_context is not None:
                 sec_ctx.update(
                     {
@@ -502,6 +521,7 @@ class ExecutionBroker:
                         "initiating_principal_id": caller_context.original_initiating_principal_id,
                         "delegating_principal_id": caller_context.delegated_by,
                         "delegation_grant_id": caller_context.delegation_grant_id,
+                        "tenant_id": caller_context.tenant_id,
                         "auth_method": (
                             caller_context.credential.auth_method
                             if caller_context.credential
@@ -1025,6 +1045,7 @@ class ExecutionBroker:
                 delegation_grant_id=(
                     caller_context.delegation_grant_id if caller_context else None
                 ),
+                tenant_id=(caller_context.tenant_id if caller_context else envelope.tenant_id),
             )
             dispatch_out = self._dispatch_to_isolated_worker(
                 envelope,
