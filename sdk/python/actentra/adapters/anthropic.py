@@ -84,21 +84,33 @@ class AnthropicToolAdapter:
 
     def execute_tool_use(
         self,
-        tool_use_block: dict[str, Any],
+        tool_use_block: Any,
         *,
         provenance: list[ProvenanceItem] | tuple[ProvenanceItem, ...] = (),
         user_goal: str | None = None,
         caller_context: CallerContext | None = None,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Execute an Anthropic ``tool_use`` block and return a ``tool_result`` block."""
+        """Execute an Anthropic ``tool_use`` dict or SDK ``ToolUseBlock``."""
         if not isinstance(tool_use_block, dict):
-            err_msg = (
-                f"Invalid tool_use payload type {type(tool_use_block).__name__}; expected dict"
-            )
-            if self._raise_on_blocked:
-                raise TypeError(err_msg)
-            return self._error_result("toolu_default", err_msg)
+            if (
+                getattr(tool_use_block, "type", None) == "tool_use"
+                and hasattr(tool_use_block, "name")
+                and hasattr(tool_use_block, "input")
+            ):
+                tool_use_block = {
+                    "type": "tool_use",
+                    "id": getattr(tool_use_block, "id", None),
+                    "name": getattr(tool_use_block, "name", None),
+                    "input": getattr(tool_use_block, "input", None),
+                }
+            else:
+                err_msg = (
+                    f"Invalid tool_use payload type {type(tool_use_block).__name__}; expected dict"
+                )
+                if self._raise_on_blocked:
+                    raise TypeError(err_msg)
+                return self._error_result("toolu_default", err_msg)
 
         call_id_raw = tool_use_block.get("id")
         call_id = (
@@ -200,12 +212,50 @@ class AnthropicToolAdapter:
             if self._raise_on_blocked:
                 raise
             return self._error_result(
-                call_id, f"Postcondition verification {exc.outcome_status}: {exc}"
+                call_id,
+                f"Postcondition verification {exc.outcome_status}: {exc}",
+                details=exc.to_outcome_summary(),
             )
         except Exception as exc:
             if self._raise_on_blocked:
                 raise
             return self._error_result(call_id, f"Tool execution failed: {type(exc).__name__}")
+
+    def execute_message_tools(
+        self,
+        message_or_blocks: Any,
+        *,
+        provenance: list[ProvenanceItem] | tuple[ProvenanceItem, ...] = (),
+        user_goal: str | None = None,
+        caller_context: CallerContext | None = None,
+        idempotency_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Execute all ``tool_use`` blocks from an Anthropic ``Message`` or content list."""
+        if isinstance(message_or_blocks, (list, tuple)):
+            blocks = list(message_or_blocks)
+        elif hasattr(message_or_blocks, "content") and isinstance(
+            message_or_blocks.content, (list, tuple)
+        ):
+            blocks = list(message_or_blocks.content)
+        else:
+            raise TypeError(
+                f"Expected Anthropic Message or content blocks list, "
+                f"got {type(message_or_blocks).__name__}"
+            )
+        results: list[dict[str, Any]] = []
+        for block in blocks:
+            b_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            if b_type == "tool_use":
+                results.append(
+                    self.execute_tool_use(
+                        block,
+                        provenance=provenance,
+                        user_goal=user_goal,
+                        caller_context=caller_context,
+                        idempotency_key=idempotency_key,
+                    )
+                )
+        return results
 
     def _invoke_callable(self, fn: Callable[..., Any], args: dict[str, Any]) -> Any:
         sig = inspect.signature(fn)
@@ -215,10 +265,19 @@ class AnthropicToolAdapter:
         filtered = {k: v for k, v in args.items() if k in sig.parameters}
         return fn(**filtered)
 
-    def _error_result(self, tool_use_id: str, error_message: str) -> dict[str, Any]:
+    def _error_result(
+        self,
+        tool_use_id: str,
+        error_message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"error": error_message}
+        if details:
+            payload.update(details)
         return {
             "type": "tool_result",
             "tool_use_id": tool_use_id,
-            "content": canonicalize_json({"error": error_message}),
+            "content": canonicalize_json(payload),
             "is_error": True,
         }

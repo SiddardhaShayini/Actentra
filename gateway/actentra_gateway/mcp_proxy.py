@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import secrets
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import IO, Any, Literal
@@ -105,6 +107,8 @@ class MCPStdioProxy:
         caller_context: CallerContext | None = None,
         session_id: str | None = None,
         allowed_unmediated_methods: frozenset[str] | None = None,
+        adapter_id: str = "first_party:mcp_stdio",
+        source_protocol: str = "mcp_stdio",
     ) -> None:
         self._boundary = boundary
         self._forward = forward
@@ -114,6 +118,8 @@ class MCPStdioProxy:
         self._caller_context = caller_context
         self._session_id = session_id
         self._allowed_unmediated_methods = allowed_unmediated_methods
+        self._adapter_id = adapter_id
+        self._source_protocol = source_protocol
         self._pinned_tool_hashes: dict[str, str] = {}
         self._poisoned_tools: set[str] = set()
         self._tool_schemas: dict[str, tuple[frozenset[str], bool]] = {}
@@ -345,14 +351,19 @@ class MCPStdioProxy:
                 }
 
         is_pinned = raw_name in self._pinned_tool_hashes
+        effective_agent_id = (
+            self._caller_context.effective_principal_id
+            if (self._caller_context is not None and self._caller_context.authenticated)
+            else self._boundary._agent_id
+        )
         adapter_req = AdapterRequest(
-            adapter_id="first_party:mcp_stdio",
+            adapter_id=self._adapter_id,
             adapter_version="1.0.0",
-            source_protocol="mcp_stdio",
+            source_protocol=self._source_protocol,
             adapter_trust="first_party_verified" if is_pinned else "untrusted_external",
             call_id=str(req_id) if req_id is not None else f"mcp:{raw_name}",
             session_id=self._session_id or self._boundary._session_id,
-            agent_id=self._boundary._agent_id,
+            agent_id=effective_agent_id,
             tool=mapped.tool,
             verb=mapped.verb,
             resource=mapped.resource,
@@ -529,3 +540,143 @@ def serve_stdio(
             proc.kill()
             proc.wait()
     return int(proc.returncode or 0)
+
+
+DEFAULT_HTTP_UNMEDIATED_METHODS: frozenset[str] = frozenset(
+    {"initialize", "notifications/initialized", "tools/list", "ping"}
+)
+
+
+class MCPStreamableHTTPHandler:
+    """MCP Streamable HTTP (2025-03-26) handler with session-principal binding."""
+
+    def __init__(
+        self,
+        *,
+        boundary: Boundary,
+        forward: ForwardFn,
+        tool_mapper: ToolMapper | None = None,
+        taint_on_untrusted_tool: bool = True,
+        allowed_unmediated_methods: frozenset[str] | None = None,
+    ) -> None:
+        self._boundary = boundary
+        self._forward = forward
+        self._tool_mapper = tool_mapper
+        self._taint_on_untrusted_tool = taint_on_untrusted_tool
+        self._allowed_unmediated_methods = (
+            allowed_unmediated_methods
+            if allowed_unmediated_methods is not None
+            else DEFAULT_HTTP_UNMEDIATED_METHODS
+        )
+        self._lock = threading.Lock()
+        self._sessions: dict[str, tuple[str, MCPStdioProxy]] = {}
+
+    def _new_proxy(self, *, caller_context: CallerContext, session_id: str) -> MCPStdioProxy:
+        return MCPStdioProxy(
+            boundary=self._boundary,
+            forward=self._forward,
+            tool_mapper=self._tool_mapper,
+            taint_on_untrusted_tool=self._taint_on_untrusted_tool,
+            caller_context=caller_context,
+            session_id=session_id,
+            allowed_unmediated_methods=self._allowed_unmediated_methods,
+            adapter_id="first_party:mcp_http",
+            source_protocol="mcp_streamable_http",
+        )
+
+    def handle_post(
+        self,
+        msg: dict[str, Any],
+        *,
+        caller_context: CallerContext,
+        session_id: str | None = None,
+    ) -> tuple[int, dict[str, Any] | None, str]:
+        """Handle one MCP Streamable HTTP POST JSON-RPC message.
+
+        Returns ``(http_status, json_body_or_none, mcp_session_id)``.
+        """
+        if not isinstance(msg, dict):
+            return (
+                400,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Request body must be a JSON object"},
+                },
+                session_id or "",
+            )
+
+        principal = caller_context.effective_principal_id
+        method = msg.get("method")
+
+        with self._lock:
+            if session_id:
+                entry = self._sessions.get(session_id)
+                if entry is None:
+                    return (
+                        404,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id"),
+                            "error": {"code": -32001, "message": "Unknown Mcp-Session-Id"},
+                        },
+                        session_id,
+                    )
+                bound_principal, proxy = entry
+                if bound_principal != principal:
+                    return (
+                        403,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg.get("id"),
+                            "error": {
+                                "code": -32001,
+                                "message": "Mcp-Session-Id is bound to a different principal",
+                            },
+                        },
+                        session_id,
+                    )
+                active_sid = session_id
+            elif method == "initialize":
+                active_sid = secrets.token_urlsafe(24)
+                proxy = self._new_proxy(caller_context=caller_context, session_id=active_sid)
+                self._sessions[active_sid] = (principal, proxy)
+            else:
+                # Require explicit Mcp-Session-Id for non-initialize calls, or bind ephemeral
+                return (
+                    400,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id"),
+                        "error": {
+                            "code": -32600,
+                            "message": "Missing Mcp-Session-Id header for initialized session",
+                        },
+                    },
+                    "",
+                )
+
+        reply = proxy.handle_message(msg)
+        if reply is None:
+            return (202, None, active_sid)
+        return (200, reply, active_sid)
+
+    def handle_delete(
+        self,
+        *,
+        caller_context: CallerContext,
+        session_id: str | None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Terminate an MCP Streamable HTTP session owned by ``caller_context``."""
+        if not session_id:
+            return (400, {"error": "Missing Mcp-Session-Id header"})
+        principal = caller_context.effective_principal_id
+        with self._lock:
+            entry = self._sessions.get(session_id)
+            if entry is None:
+                return (404, {"error": "Unknown Mcp-Session-Id"})
+            bound_principal, _ = entry
+            if bound_principal != principal:
+                return (403, {"error": "Mcp-Session-Id is bound to a different principal"})
+            del self._sessions[session_id]
+        return (200, {"status": "terminated", "session_id": session_id})

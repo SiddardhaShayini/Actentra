@@ -8,7 +8,7 @@
 
 **Actentra** (`pip install actentra`, pre-1.0 alpha; initial PyPI release `0.1.0a0`, current candidate `0.1.0a1`) is a lightweight, local-first deterministic execution boundary for AI agents. It sits between any model or agent framework and real-world tools—canonicalizing each tool call, evaluating deterministic YAML policies and risk tags, binding human approvals to an exact action hash, verifying postconditions, and writing tamper-evident hash-chained receipts.
 
-> **Documentation:** **[Documentation Index](docs/README.md)** · **[Quickstart](docs/guides/quickstart.md)** · **[Policy Reference](docs/reference/policy-reference.md)** · **[CLI Reference](docs/reference/cli-reference.md)** · **[AI-Agent Integration](docs/guides/ai-agent-integration.md)** · **[MCP Integration](docs/guides/mcp-integration.md)** · **[Examples](examples/README.md)** · **[API Reference](docs/reference/api-reference.md)** · **[Formal Security Model](ACTENTRA_SECURITY_MODEL.md)**
+> **Documentation:** **[Documentation Index](docs/README.md)** · **[Quickstart](docs/guides/quickstart.md)** · **[Policy Reference](docs/reference/policy-reference.md)** · **[CLI Reference](docs/reference/cli-reference.md)** · **[AI-Agent Integration](docs/guides/ai-agent-integration.md)** · **[Integration Compatibility](ACTENTRA_INTEGRATION_COMPATIBILITY.md)** · **[MCP Integration](docs/guides/mcp-integration.md)** · **[Examples](examples/README.md)** · **[API Reference](docs/reference/api-reference.md)** · **[Formal Security Model](ACTENTRA_SECURITY_MODEL.md)**
 
 ---
 
@@ -22,7 +22,7 @@
 
 ## Key Capabilities
 
-- **In-Process SDK & Adapters:** `Boundary`, `@boundary.guard`, `FunctionCallAdapter` (OpenAI/Anthropic format), `LangChainToolWrapper`, and `MCPStdioProxy` (with `tools/list` SHA-256 schema pinning).
+- **In-Process SDK & Adapters:** `Boundary`, `@boundary.guard`, `FunctionCallAdapter` (OpenAI), `AnthropicToolAdapter`, `GoogleGenAIToolAdapter`, `LangChainToolWrapper`, `LangGraphToolAdapter`, `LlamaIndexToolWrapper`, `MCPStdioProxy`, `MCPStreamableHTTPHandler`, and `ActentraGatewayClient` (plus `@actentra/gateway-client` for TypeScript). See [ACTENTRA_INTEGRATION_COMPATIBILITY.md](ACTENTRA_INTEGRATION_COMPATIBILITY.md).
 - **Deterministic Policy & Taint Engine:** Deny-overrides YAML rules, risk tagging (`destructive`, `external-egress`, `privilege-escalation`), dynamic session/principal taint (`principal_taints`), rate limits, and cumulative budgets.
 - **Scoped Defended Executors:**
   - `LocalFSExecutor` + `WorkspaceFileVerifier` (workspace-confined, rejects traversal, ADS, 8.3 short names, and reparse points; verifies `digest_match` / `absent`).

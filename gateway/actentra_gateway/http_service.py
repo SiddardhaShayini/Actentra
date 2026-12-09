@@ -44,6 +44,7 @@ from actentra_core.identity import (
     resolve_http_caller_context,
 )
 from actentra_gateway.broker import ExecutionBroker
+from actentra_gateway.mcp_proxy import MCPStreamableHTTPHandler
 from actentra_gateway.protocol import (
     GatewayProtocolError,
     build_gateway_response,
@@ -215,6 +216,7 @@ ROUTE_SCOPE_MATRIX: dict[tuple[str, str], tuple[str, ...]] = {
     # POST routes (state-mutating action authorization)
     ("POST", "/v1/crossings"): ("crossings:submit", "crossings:propose", "crossings:evaluate"),
     ("POST", "/v1/protocol/execute"): ("crossings:propose", "crossings:execute"),
+    ("POST", "/v1/mcp"): ("crossings:propose", "crossings:execute"),
     ("POST", "/v1/crossings/*/approve"): ("crossings:approve", "approvals:write"),
     ("POST", "/v1/crossings/*/execute"): ("crossings:execute",),
     ("POST", "/v1/crossings/*/claim"): ("crossings:claim",),
@@ -236,6 +238,7 @@ ROUTE_SCOPE_MATRIX: dict[tuple[str, str], tuple[str, ...]] = {
     ("DELETE", "/v1/trace/links/*"): ("trace:delete",),
     ("DELETE", "/v1/delegations/*"): ("delegations:revoke",),
     ("DELETE", "/v1/sessions/*"): ("sessions:revoke",),
+    ("DELETE", "/v1/mcp"): ("crossings:propose",),
 }
 
 
@@ -1286,6 +1289,72 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
             self._send_json(status_code, resp)
             return
 
+        if path == "/v1/mcp":
+            mcp_handler = getattr(self.server, "mcp_http_handler", None)
+            if mcp_handler is None:
+                self._send_json(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    {"error": "MCP Streamable HTTP handler is not configured on this gateway"},
+                )
+                return
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type and content_type != "application/json":
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {
+                        "error": (
+                            f"Unsupported Content-Type {content_type!r}; "
+                            "expected application/json"
+                        )
+                    },
+                )
+                return
+            try:
+                data = self._read_json_body()
+            except Exception as exc:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                    },
+                )
+                return
+            try:
+                caller_ctx = self._get_caller_context()
+            except IdentitySecurityError as exc:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": str(exc), "code": "unauthorized_principal"},
+                )
+                return
+            mcp_sid = self.headers.get("Mcp-Session-Id")
+            clean_sid = mcp_sid.strip() if isinstance(mcp_sid, str) and mcp_sid.strip() else None
+            status_code, resp_body, out_sid = mcp_handler.handle_post(
+                data,
+                caller_context=caller_ctx,
+                session_id=clean_sid,
+            )
+            extra_headers = {"Mcp-Session-Id": out_sid} if out_sid else None
+            if resp_body is None:
+                self.send_response(status_code)
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
+                self.end_headers()
+                return
+            raw_bytes = json.dumps(resp_body, ensure_ascii=False).encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw_bytes)))
+            if extra_headers:
+                for hk, hv in extra_headers.items():
+                    self.send_header(hk, hv)
+            self.end_headers()
+            self.wfile.write(raw_bytes)
+            return
+
         if path == "/v1/protocol/execute":
             try:
                 data = self._read_json_body()
@@ -2147,6 +2216,31 @@ class ActentraHTTPHandler(BaseHTTPRequestHandler):
         if not allowed or caller_ctx is None:
             return
 
+        if path == "/v1/mcp":
+            mcp_handler = getattr(self.server, "mcp_http_handler", None)
+            if mcp_handler is None:
+                self._send_json(
+                    HTTPStatus.NOT_IMPLEMENTED,
+                    {"error": "MCP Streamable HTTP handler is not configured on this gateway"},
+                )
+                return
+            try:
+                caller_ctx = self._get_caller_context()
+            except IdentitySecurityError as exc:
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": str(exc), "code": "unauthorized_principal"},
+                )
+                return
+            mcp_sid = self.headers.get("Mcp-Session-Id")
+            clean_sid = mcp_sid.strip() if isinstance(mcp_sid, str) and mcp_sid.strip() else None
+            status_code, resp_body = mcp_handler.handle_delete(
+                caller_context=caller_ctx,
+                session_id=clean_sid,
+            )
+            self._send_json(status_code, resp_body)
+            return
+
         if path.startswith("/v1/trace/links/"):
             link_id = path[len("/v1/trace/links/") :]
             deleted = services.delete_causal_link(link_id)
@@ -2246,6 +2340,7 @@ class ActentraHTTPServer(ThreadingHTTPServer):
         trusted_proxies: tuple[str, ...] | list[str] | None = None,
         request_timeout: float = 30.0,
         execution_broker: ExecutionBroker | None = None,
+        mcp_http_handler: MCPStreamableHTTPHandler | None = None,
     ) -> None:
         host = server_address[0]
         mode = (
@@ -2343,6 +2438,7 @@ class ActentraHTTPServer(ThreadingHTTPServer):
         else:
             self.cert_registry = None
         self.require_client_cert = require_client_cert
+        self.mcp_http_handler = mcp_http_handler
         self.allowed_hosts = tuple(allowed_hosts) if allowed_hosts else ()
         self.trusted_proxies = frozenset(trusted_proxies) if trusted_proxies else frozenset()
         self.request_timeout = request_timeout
@@ -2519,6 +2615,7 @@ def create_gateway_server(
     trusted_proxies: tuple[str, ...] | list[str] | None = None,
     request_timeout: float = 30.0,
     execution_broker: ExecutionBroker | None = None,
+    mcp_http_handler: MCPStreamableHTTPHandler | None = None,
 ) -> ActentraHTTPServer:
     """Create a configured ActentraHTTPServer ready to serve."""
     return ActentraHTTPServer(
@@ -2545,6 +2642,7 @@ def create_gateway_server(
         trusted_proxies=trusted_proxies,
         request_timeout=request_timeout,
         execution_broker=execution_broker,
+        mcp_http_handler=mcp_http_handler,
     )
 
 
