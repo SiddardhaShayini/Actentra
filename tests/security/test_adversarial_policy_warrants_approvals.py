@@ -84,7 +84,7 @@ rules:
         boundary.reload_policy(load_policy_yaml(yaml_with_budget))
         assert boundary.engine.budget_tracker._receipt_store is None
 
-    def test_finding_evaluate_scoped_policies_stateless_rate_limits(self) -> None:
+    def test_finding_evaluate_scoped_policies_stateless_rate_limits(self, tmp_path: Path) -> None:
         """CONFIRMED FINDING: evaluate_scoped_policies() recreates PolicyEngine per call."""
         yaml_rate = """
 version: 1
@@ -109,7 +109,7 @@ rules:
         env = build_envelope(
             tool="fs.read",
             verb="read",
-            resource="path:C:/work/a.txt",
+            resource=f"path:{(tmp_path / 'a.txt').as_posix()}",
             session_id="sess-1",
             agent_id="agent-1",
         )
@@ -120,6 +120,7 @@ rules:
 
     def test_finding_verify_warrant_suppresses_malformed_current_time_and_rejects_naive(
         self,
+        tmp_path: Path,
     ) -> None:
         """CONFIRMED FINDING: verify_warrant ignores bad current_time_iso & crashes on naive."""
         priv = ed25519.Ed25519PrivateKey.generate()
@@ -137,7 +138,7 @@ rules:
             issuer_id="op-1",
             holder="agent-1",
             allowed_tools=("fs.read",),
-            allowed_resources=("path:C:/work/**",),
+            allowed_resources=(f"path:{tmp_path.as_posix()}/**",),
             max_uses=1,
             ttl_seconds=600.0,
         )

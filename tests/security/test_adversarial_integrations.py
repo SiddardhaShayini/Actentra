@@ -277,7 +277,7 @@ rules:
         assert resp2["result"] == {"ok": True}
 
     def test_finding_gateway_client_502_misclassified_as_blocked_when_execute_true(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         """CONFIRMED FINDING: 502/504 HTTPError mapped to status='blocked' on execute=True."""
         client = ActentraGatewayClient("http://127.0.0.1:9999")
@@ -296,7 +296,7 @@ rules:
         resp = client.execute(
             tool="fs.write",
             verb="write",
-            resource="path:C:/work/a.txt",
+            resource=f"path:{(tmp_path / 'a.txt').as_posix()}",
             params={"content": "x"},
             execute=True,
         )
