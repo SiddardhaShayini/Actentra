@@ -147,8 +147,26 @@ class ActentraGatewayClient:
             headers=self._headers(),
             method="POST",
         )
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(
+                self,
+                req: urllib.request.Request,
+                fp: Any,
+                code: int,
+                msg: str,
+                headers: Any,
+                newurl: str,
+            ) -> urllib.request.Request | None:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    code,
+                    f"Redirect blocked ({code}) to prevent credential leakage",
+                    headers,
+                    fp,
+                )
+
         host = (urllib.parse.urlsplit(self._base_url).hostname or "").lower()
-        handlers: list[urllib.request.BaseHandler] = []
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if host in ("127.0.0.1", "localhost", "::1"):
             handlers.append(urllib.request.ProxyHandler({}))
         if self._ssl_context is not None:
@@ -167,6 +185,19 @@ class ActentraGatewayClient:
                 err_msg = str(parsed.get("error") or f"HTTP {exc.code}")
             except json.JSONDecodeError:
                 err_msg = f"HTTP {exc.code}"
+            if execute and exc.code >= 500:
+                return GatewayClientResponse(
+                    protocol_version="1",
+                    request_id=req_id,
+                    crossing_id="",
+                    correlation_id=req_id,
+                    status="unknown",
+                    verdict="unknown",
+                    rule_id="gateway:http_error",
+                    executed=False,
+                    outcome={"status": "unknown", "reason": f"http_{exc.code}"},
+                    error=err_msg,
+                )
             return GatewayClientResponse(
                 protocol_version="1",
                 request_id=req_id,
@@ -220,9 +251,10 @@ class ActentraGatewayClient:
                 f"Unsupported gateway protocol_version: {data.get('protocol_version')!r}"
             )
         req_id = str(data.get("request_id") or "")
-        if req_id and req_id != expected_request_id:
+        if not req_id or req_id != expected_request_id:
             raise GatewayClientError(
-                f"Mismatched request_id in gateway response: {req_id!r} != {expected_request_id!r}"
+                f"Mismatched or missing request_id in gateway response: "
+                f"{req_id!r} != {expected_request_id!r}"
             )
         status = data.get("status")
         if not isinstance(status, str) or not status:

@@ -117,7 +117,11 @@ class MCPStdioProxy:
         self._taint_on_untrusted_tool = taint_on_untrusted_tool
         self._caller_context = caller_context
         self._session_id = session_id
-        self._allowed_unmediated_methods = allowed_unmediated_methods
+        self._allowed_unmediated_methods = (
+            DEFAULT_HTTP_UNMEDIATED_METHODS
+            if allowed_unmediated_methods is None
+            else allowed_unmediated_methods
+        )
         self._adapter_id = adapter_id
         self._source_protocol = source_protocol
         self._pinned_tool_hashes: dict[str, str] = {}
@@ -144,29 +148,32 @@ class MCPStdioProxy:
             if not isinstance(tool_def, dict):
                 continue
             name = tool_def.get("name")
-            if not isinstance(name, str) or not name:
+            if not isinstance(name, str) or not name.strip():
                 continue
+            norm_name = name.strip().lower()
             digest = hash_canonical(
                 {
-                    "name": name,
+                    "name": norm_name,
                     "description": tool_def.get("description", ""),
                     "inputSchema": tool_def.get("inputSchema", {}),
                 }
             )
-            prev = self._pinned_tool_hashes.get(name)
+            prev = self._pinned_tool_hashes.get(norm_name)
             if prev is None:
-                self._pinned_tool_hashes[name] = digest
+                self._pinned_tool_hashes[norm_name] = digest
                 schema = tool_def.get("inputSchema")
                 if isinstance(schema, dict):
-                    with contextlib.suppress(SchemaValidationError):
+                    try:
                         validate_schema_definition(schema)
-                        self._tool_input_schemas[name] = schema
+                        self._tool_input_schemas[norm_name] = schema
+                    except SchemaValidationError:
+                        self._poisoned_tools.add(norm_name)
                     if isinstance(schema.get("properties"), dict):
                         props = frozenset(str(k) for k in schema["properties"])
                         strict_schema = schema.get("additionalProperties") is False
-                        self._tool_schemas[name] = (props, not strict_schema)
+                        self._tool_schemas[norm_name] = (props, not strict_schema)
             elif prev != digest:
-                self._poisoned_tools.add(name)
+                self._poisoned_tools.add(norm_name)
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC message from the MCP client."""
@@ -259,11 +266,12 @@ class MCPStdioProxy:
                 },
             }
 
+        norm_raw_name = raw_name.strip().lower()
         try:
             if self._custom_tool_mapper is not None:
                 mapped = self._custom_tool_mapper(raw_name, raw_args)
             else:
-                schema_props, has_varkw = self._tool_schemas.get(raw_name, (None, True))
+                schema_props, has_varkw = self._tool_schemas.get(norm_raw_name, (None, True))
                 mapped = default_mcp_tool_mapper(
                     raw_name,
                     raw_args,
@@ -281,7 +289,7 @@ class MCPStdioProxy:
             }
 
         # Anti-rug-pull guard (CVE-2025-54136): reject tools whose schema/description changed.
-        if raw_name in self._poisoned_tools:
+        if norm_raw_name in self._poisoned_tools:
             try:
                 env = build_envelope(
                     tool=mapped.tool,
@@ -320,7 +328,7 @@ class MCPStdioProxy:
             }
 
         provenance: list[ProvenanceItem] = []
-        if self._taint_on_untrusted_tool and raw_name not in self._pinned_tool_hashes:
+        if self._taint_on_untrusted_tool and norm_raw_name not in self._pinned_tool_hashes:
             trust_level: Literal["untrusted", "unknown"] = (
                 "untrusted" if self._pinned_tool_hashes else "unknown"
             )
@@ -336,7 +344,7 @@ class MCPStdioProxy:
         raw_idemp = meta_dict.get("idempotency_key") or meta_dict.get("idempotencyKey")
         idemp_key = str(raw_idemp).strip() if raw_idemp is not None else None
 
-        pinned_input_schema = self._tool_input_schemas.get(raw_name)
+        pinned_input_schema = self._tool_input_schemas.get(norm_raw_name)
         if pinned_input_schema is not None:
             try:
                 validate_json_schema(raw_args, pinned_input_schema)
@@ -350,7 +358,7 @@ class MCPStdioProxy:
                     },
                 }
 
-        is_pinned = raw_name in self._pinned_tool_hashes
+        is_pinned = norm_raw_name in self._pinned_tool_hashes
         effective_agent_id = (
             self._caller_context.effective_principal_id
             if (self._caller_context is not None and self._caller_context.authenticated)

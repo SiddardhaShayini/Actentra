@@ -65,10 +65,10 @@ rules:
 class TestIntegrationBypasses:
     """Adversarial tests across all adapter and client integrations."""
 
-    def test_finding_function_calling_interpreter_eval_and_sql_quoted_bypass(
+    def test_function_calling_interpreter_eval_and_sql_quoted_blocked(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: versioned interpreters & quoted SQL schemas bypass checks."""
+        """REMEDIATED F-18: versioned interpreters, combined flags, quoted SQL & NaN blocked."""
         boundary = _allow_read_deny_all_boundary(tmp_path)
         adapter = FunctionCallAdapter(boundary)
         seen: list[dict[str, Any]] = []
@@ -84,31 +84,30 @@ class TestIntegrationBypasses:
             resource_fn=None,
             fn=lambda **kw: {"rows": []},
         )
-        # Baseline: python -c is blocked by _validate_and_resolve_exec
-        res_blocked = adapter.execute_call(
-            {"name": "proc.exec", "arguments": json.dumps({"command": "python -c 'import os'"})}
-        )
-        assert res_blocked["is_error"] is True
+        for bad_cmd in ["python -c 'import os'", "python3.11 -c 'import os'", "bash -lc 'id'"]:
+            res = adapter.execute_call(
+                {"name": "proc.exec", "arguments": json.dumps({"command": bad_cmd})}
+            )
+            assert res["is_error"] is True
         assert len(seen) == 0
 
-        # Bypass 1: python3.11 -c bypasses _INTERPRETER_EVAL_FLAGS
-        res_bypass = adapter.execute_call(
-            {"name": "proc.exec", "arguments": json.dumps({"command": "python3.11 -c 'import os'"})}
-        )
-        assert len(seen) == 1
-        assert res_bypass["is_error"] is False
-
-        # Bypass 2: quoted schema "other_db"."users" bypasses _SQL_QUALIFIED_TABLE_RE
         res_sql = adapter.execute_call(
             {
                 "name": "sql.query",
                 "arguments": json.dumps({"query": 'SELECT * FROM "other_db"."users"'}),
             }
         )
-        assert res_sql["is_error"] is False
+        assert res_sql["is_error"] is True
 
-    def test_finding_langchain_default_underlying_and_param_mismatch(self, tmp_path: Path) -> None:
-        """CONFIRMED FINDING: LangChainToolWrapper exposes .underlying & mismatches params."""
+        res_nan = adapter.execute_call(
+            {"name": "sql.query", "arguments": '{"x": NaN}'}
+        )
+        assert res_nan["is_error"] is True
+
+    def test_langchain_blocks_underlying_by_default_and_preserves_param_parity(
+        self, tmp_path: Path
+    ) -> None:
+        """REMEDIATED F-17: LangChainToolWrapper locks .underlying & passes evaluated params."""
         boundary = _allow_read_deny_all_boundary(tmp_path)
         calls: list[Any] = []
 
@@ -127,16 +126,16 @@ class TestIntegrationBypasses:
             verb="read",
             resource_fn=lambda args: f"path:{(tmp_path / args['path']).as_posix()}",
         )
-        # 1. Default allow_underlying_access=True allows direct bypass
-        assert wrapper.underlying is not None
+        with pytest.raises(PermissionError):
+            _ = wrapper.underlying
 
-        # 2. Parameter mismatch: Boundary evaluates merged kwargs (path="b.txt"),
-        # while FakeTool.invoke receives unmerged input_val (path="a.txt")!
         wrapper.invoke({"path": "a.txt"}, path="b.txt")
-        assert calls[-1][0] == {"path": "a.txt"}
+        assert calls[-1][0] == {"path": "b.txt"}
 
-    def test_finding_llamaindex_default_underlying_and_param_mismatch(self, tmp_path: Path) -> None:
-        """CONFIRMED FINDING: LlamaIndexToolWrapper exposes .underlying & mismatches params."""
+    def test_llamaindex_blocks_underlying_by_default_and_preserves_param_parity(
+        self, tmp_path: Path
+    ) -> None:
+        """REMEDIATED F-17: LlamaIndexToolWrapper locks .underlying & passes evaluated params."""
         boundary = _allow_read_deny_all_boundary(tmp_path)
         calls: list[Any] = []
 
@@ -152,10 +151,12 @@ class TestIntegrationBypasses:
             verb="read",
             resource_fn=lambda args: f"path:{(tmp_path / args['path']).as_posix()}",
         )
-        assert wrapper.underlying is not None
+        with pytest.raises(PermissionError):
+            _ = wrapper.underlying
+
         wrapper.call({"path": "a.txt"}, path="b.txt")
-        assert calls[-1][0] == ({"path": "a.txt"},)
-        assert calls[-1][1] == {"path": "b.txt"}
+        assert calls[-1][0] == ({"path": "b.txt"},)
+        assert calls[-1][1] == {}
 
     def test_finding_anthropic_post_execution_nan_masks_executed_call(self, tmp_path: Path) -> None:
         """CONFIRMED FINDING: AnthropicToolAdapter masks post-exec CanonicalizationError."""
@@ -187,10 +188,10 @@ class TestIntegrationBypasses:
         assert res["is_error"] is True
         assert "blocked" in json.dumps(res).lower()
 
-    def test_finding_mcp_proxy_unmediated_methods_and_name_normalization_bypass(
+    def test_mcp_proxy_blocks_unmediated_methods_and_case_ws_pinning_bypass(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: MCPStdioProxy forwards non-tools/call & skips pinning on case/ws."""
+        """REMEDIATED F-16: MCPStdioProxy blocks unallowed methods & normalizes pinning."""
         boundary = _allow_read_deny_all_boundary(tmp_path)
         forwarded: list[dict[str, Any]] = []
 
@@ -218,8 +219,8 @@ class TestIntegrationBypasses:
             return {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"ok": True}}
 
         proxy = MCPStdioProxy(boundary=boundary, forward=fake_forward)
-        # 1. Non-tools/call method forwarded unmediated when allowed_unmediated_methods=None
-        proxy.handle_message(
+        # 1. Non-allowlisted method rejected fail-closed
+        blocked_resp = proxy.handle_message(
             {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -227,20 +228,10 @@ class TestIntegrationBypasses:
                 "params": {"uri": "file:///etc/passwd"},
             }
         )
-        assert len(forwarded) == 1
+        assert blocked_resp is not None and "error" in blocked_resp
+        assert len(forwarded) == 0
 
-        # Pin tools/list
-        proxy.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-
-        # 2. Calling " READ_FILE " with missing 'path' & extra field bypasses inputSchema!
-        proxy.handle_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {"name": " READ_FILE ", "arguments": {"unexpected": 123}},
-            }
-        )
+        # 2. Case/whitespace variant " READ_FILE " cannot bypass inputSchema!
         yaml_mcp = """
 version: 1
 policy_id: mcp-allow
@@ -271,10 +262,7 @@ rules:
                 },
             }
         )
-        # Should have been rejected by inputSchema (additionalProperties=False),
-        # but succeeds because _tool_input_schemas lookup used unstripped/case-sensitive raw_name!
-        assert "error" not in resp2
-        assert resp2["result"] == {"ok": True}
+        assert resp2 is not None and "error" in resp2
 
     def test_finding_gateway_client_502_misclassified_as_blocked_when_execute_true(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -300,5 +288,5 @@ rules:
             params={"content": "x"},
             execute=True,
         )
-        assert resp.status == "blocked"
+        assert resp.status == "unknown"
         assert resp.executed is False

@@ -408,7 +408,28 @@ class SSRFSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             new_hostname = (new_parsed.hostname or "").lower()
             if new_hostname:
                 self._resolver.resolve_and_pin(new_hostname)
-        return super().redirect_request(req, fp, code, msg, headers, full_newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, full_newurl)
+        if new_req is not None and base_url:
+            old_p = urllib.parse.urlsplit(base_url)
+            new_p = urllib.parse.urlsplit(full_newurl)
+            old_origin = (
+                old_p.scheme.lower(),
+                (old_p.hostname or "").lower(),
+                old_p.port or (443 if old_p.scheme.lower() == "https" else 80),
+            )
+            new_origin = (
+                new_p.scheme.lower(),
+                (new_p.hostname or "").lower(),
+                new_p.port or (443 if new_p.scheme.lower() == "https" else 80),
+            )
+            if old_origin != new_origin:
+                for hdr_key in list(new_req.headers.keys()):
+                    if hdr_key.lower() in ("authorization", "proxy-authorization", "cookie"):
+                        new_req.remove_header(hdr_key)
+                for hdr_key in list(new_req.unredirected_hdrs.keys()):
+                    if hdr_key.lower() in ("authorization", "proxy-authorization", "cookie"):
+                        del new_req.unredirected_hdrs[hdr_key]
+        return new_req
 
 
 class ScopedHTTPExecutor:
@@ -431,24 +452,32 @@ class ScopedHTTPExecutor:
         self._default_max_bytes = default_max_response_bytes
         self._secrets_broker = secrets_broker
 
-    def _check_host_allowed(self, hostname: str, constraints: dict[str, Any]) -> None:
-        host_rules = constraints.get("allowed_hosts") or self._allowed_hosts
-        if host_rules is None:
-            return
-
-        normalized_host = hostname.lower()
-        for rule in host_rules:
+    def _host_matches_rules(self, normalized_host: str, rules: Any) -> bool:
+        for rule in rules:
             r = str(rule).lower().strip()
             if r.startswith("*."):
                 suffix = r[1:]  # e.g. .example.com
                 if normalized_host.endswith(suffix) and normalized_host != suffix[1:]:
-                    return
+                    return True
             elif normalized_host == r:
-                return
+                return True
+        return False
 
-        raise ExecutorError(
-            f"Host {hostname!r} is not in the allowed hosts list: {list(host_rules)}"
-        )
+    def _check_host_allowed(self, hostname: str, constraints: dict[str, Any]) -> None:
+        normalized_host = hostname.lower()
+        if self._allowed_hosts is not None and not self._host_matches_rules(
+            normalized_host, self._allowed_hosts
+        ):
+            raise ExecutorError(
+                f"Host {hostname!r} is not in the allowed hosts list: "
+                f"{list(self._allowed_hosts)}"
+            )
+        constraint_rules = constraints.get("allowed_hosts")
+        if constraint_rules and not self._host_matches_rules(normalized_host, constraint_rules):
+            raise ExecutorError(
+                f"Host {hostname!r} is not in the allowed hosts list: "
+                f"{list(constraint_rules)}"
+            )
 
     def _verify_destination_ip(
         self,

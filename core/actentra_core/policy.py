@@ -625,6 +625,7 @@ def evaluate_scoped_policies(
     bindings: list[ScopedPolicyBinding] | tuple[ScopedPolicyBinding, ...],
     *,
     record_rate_limit: bool = True,
+    engines: dict[str, PolicyEngine] | None = None,
 ) -> Decision:
     """Deterministically compose scoped policies with mandatory deny-overrides.
 
@@ -650,7 +651,14 @@ def evaluate_scoped_policies(
     strongest: Decision | None = None
     strongest_scope: str = ""
     for binding in ordered:
-        engine = PolicyEngine(binding.pack)
+        if engines is not None:
+            cache_key = f"{binding.scope_level}:{binding.scope_target}:{binding.pack.policy_hash}"
+            engine = engines.get(cache_key)
+            if engine is None:
+                engine = PolicyEngine(binding.pack)
+                engines[cache_key] = engine
+        else:
+            engine = PolicyEngine(binding.pack)
         dec = engine.evaluate(envelope, record_rate_limit=record_rate_limit)
         if (
             strongest is None

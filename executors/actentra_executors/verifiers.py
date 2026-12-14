@@ -69,6 +69,27 @@ class WorkspaceFileVerifier:
             )
         raw_path = clean[5:]
         try:
+            canon_logical = canonicalize_windows_path(
+                raw_path,
+                base_dir=self._workspace_root,
+                resolve_fs=False,
+            )
+        except CanonicalizationError as exc:
+            raise ObservationError(f"Path outside workspace or malformed: {exc}") from exc
+
+        logical_target = Path(
+            canon_logical.replace("/", "\\") if os.name == "nt" else canon_logical
+        )
+        try:
+            logical_target.relative_to(self._root_path)
+        except ValueError as exc:
+            raise ObservationError(
+                f"Path {raw_path!r} resolved outside workspace root {self._workspace_root}"
+            ) from exc
+        if os.path.islink(logical_target):
+            return logical_target, f"path:{canon_logical}"
+
+        try:
             canon = canonicalize_windows_path(
                 raw_path,
                 base_dir=self._workspace_root,
@@ -134,17 +155,18 @@ class WorkspaceFileVerifier:
             if not stat.S_ISREG(st.st_mode):
                 raise ObservationError("Target path is not a regular file")
             fd_real = _get_fd_real_path(fd)
-            if fd_real is not None:
-                try:
-                    canonicalize_windows_path(
-                        fd_real,
-                        base_dir=self._workspace_root,
-                        resolve_fs=True,
-                    )
-                except CanonicalizationError as exc:
-                    raise ObservationError(
-                        f"Opened file escapes workspace boundary: {exc}"
-                    ) from exc
+            if fd_real is None:
+                raise ObservationError("Cannot verify opened file path containment")
+            try:
+                canonicalize_windows_path(
+                    fd_real,
+                    base_dir=self._workspace_root,
+                    resolve_fs=True,
+                )
+            except CanonicalizationError as exc:
+                raise ObservationError(
+                    f"Opened file escapes workspace boundary: {exc}"
+                ) from exc
 
             h = hashlib.sha256()
             total_read = 0
@@ -191,6 +213,22 @@ class WorkspaceFileVerifier:
                 expires_at=exp_time,
                 error=f"Target resolution error: {exc}",
                 metadata={"resolved": False},
+            )
+
+        # Reject symlinks (including dangling symlinks) before any exists/is_file check
+        if os.path.islink(target):
+            return build_observation(
+                subject_resource=norm_res,
+                claim=norm_claim,
+                status="refuted",
+                verifier_id=_VERIFIER_ID,
+                verifier_version=_VERIFIER_VERSION,
+                trust_domain=_TRUST_DOMAIN,
+                crossing_id=crossing_id,
+                observed_at=obs_time,
+                expires_at=exp_time,
+                error="Symlink target is not permitted",
+                metadata={"is_symlink": True},
             )
 
         # 1. Claim: exists

@@ -54,7 +54,7 @@ class LlamaIndexToolWrapper:
         user_goal: str | None = None,
         caller_context: CallerContext | None = None,
         input_schema: dict[str, Any] | None = None,
-        allow_underlying_access: bool = True,
+        allow_underlying_access: bool = False,
     ) -> None:
         if input_schema is not None:
             validate_schema_definition(input_schema)
@@ -152,6 +152,12 @@ class LlamaIndexToolWrapper:
     ) -> Any:
         """Mediate LlamaIndex tool ``call()`` through Actentra boundary."""
         args_dict = self._normalize_args(args, kwargs)
+        if len(args) == 1 and isinstance(args[0], dict) and kwargs:
+            exec_args: tuple[Any, ...] = (args_dict,)
+            exec_kwargs: dict[str, Any] = {}
+        else:
+            exec_args = args
+            exec_kwargs = kwargs
         resource = self.resource_fn(args_dict)
         effective_ctx = caller_context or self._caller_context
         adapter_req = AdapterRequest(
@@ -176,7 +182,7 @@ class LlamaIndexToolWrapper:
         return self._boundary.execute_request(
             adapter_req,
             input_schema=self._input_schema,
-            fn=lambda _env, _dec: self._execute_underlying(args, kwargs),
+            fn=lambda _env, _dec: self._execute_underlying(exec_args, exec_kwargs),
             caller_context=effective_ctx,
             raise_on_postcondition_failure=True,
         )
@@ -196,7 +202,7 @@ def wrap_llamaindex_tool(
     user_goal: str | None = None,
     caller_context: CallerContext | None = None,
     input_schema: dict[str, Any] | None = None,
-    allow_underlying_access: bool = True,
+    allow_underlying_access: bool = False,
 ) -> LlamaIndexToolWrapper:
     """Convenience helper to wrap a LlamaIndex tool with an Actentra Boundary."""
     return LlamaIndexToolWrapper(

@@ -635,11 +635,26 @@ class ExecutionBroker:
             finally:
                 sandbox_proc.cleanup()
 
-        # Worker returned an authenticated response; redact any residual secrets just in case
+        # Worker returned an authenticated response; redact any residual secrets in result & error
+        def _redact_obj(obj: Any) -> Any:
+            broker = self._services.boundary.secrets_broker
+            if broker is None or obj is None:
+                return obj
+            if isinstance(obj, str):
+                return broker.redact(obj)
+            if isinstance(obj, dict):
+                return {k: _redact_obj(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_redact_obj(v) for v in obj]
+            if isinstance(obj, tuple):
+                return tuple(_redact_obj(v) for v in obj)
+            return obj
+
+        redacted_result = _redact_obj(worker_resp.result)
         res_hash: str | None = None
-        if worker_resp.result is not None:
+        if redacted_result is not None:
             with contextlib.suppress(Exception):
-                res_hash = hash_canonical(worker_resp.result)
+                res_hash = hash_canonical(redacted_result)
 
         err_out = worker_resp.error
         if err_out and self._services.boundary.secrets_broker is not None:
@@ -841,7 +856,7 @@ class ExecutionBroker:
             return {
                 "executed": True,
                 "status": final_stat,
-                "result": worker_resp.result,
+                "result": redacted_result,
                 "isolation": guarantees.to_dict(),
             }
 
@@ -875,12 +890,12 @@ class ExecutionBroker:
                 crossing_id=envelope.crossing_id,
                 status="completed",
                 result_hash=res_hash,
-                response={"status": "success", "result": worker_resp.result},
+                response={"status": "success", "result": redacted_result},
             )
         return {
             "executed": True,
             "status": "success",
-            "result": worker_resp.result,
+            "result": redacted_result,
             "isolation": guarantees.to_dict(),
         }
 

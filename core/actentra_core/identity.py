@@ -582,6 +582,9 @@ class DelegationGrant:
             data["allow_subdelegation"] = self.allow_subdelegation
             data["original_principal_id"] = self.original_principal_id
             data["policy_constraints"] = self.policy_constraints
+        if self.tenant_id != DEFAULT_TENANT_ID or self.cross_tenant_allowed:
+            data["tenant_id"] = self.tenant_id
+            data["cross_tenant_allowed"] = self.cross_tenant_allowed
         return canonicalize_json(data).encode("utf-8")
 
     def verify_signature(self, pubkey_pem: bytes) -> tuple[bool, str]:
@@ -628,6 +631,8 @@ class DelegationGrant:
             "allow_subdelegation": self.allow_subdelegation,
             "original_principal_id": self.original_principal_id,
             "policy_constraints": self.policy_constraints,
+            "tenant_id": self.tenant_id,
+            "cross_tenant_allowed": self.cross_tenant_allowed,
         }
 
     @classmethod
@@ -694,6 +699,8 @@ class DelegationGrant:
             policy_constraints=dict(raw_constraints)
             if isinstance(raw_constraints, dict)
             else None,
+            tenant_id=normalize_tenant_id(data.get("tenant_id")),
+            cross_tenant_allowed=bool(data.get("cross_tenant_allowed", False)),
         )
 
 
@@ -759,8 +766,10 @@ class DelegationRegistry:
                     f"is not authorized for agent '{a}' and cannot delegate it"
                 )
 
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise IdentitySecurityError("Delegation grant ttl_seconds must be positive")
         now = time.time()
-        expires_at = (now + ttl_seconds) if ttl_seconds is not None and ttl_seconds > 0 else None
+        expires_at = (now + ttl_seconds) if ttl_seconds is not None else None
 
         tools_tuple = tuple(allowed_tools)
         verbs_tuple = tuple(allowed_verbs)
@@ -1589,10 +1598,14 @@ class CallerContext:
             low_roles = {str(r).strip().lower() for r in self.roles}
             if not (low_roles & _OPERATOR_CAPABLE_ROLES):
                 return False
+            return self.principal_type in (
+                PrincipalType.LOCAL_PROCESS,
+                PrincipalType.AUTHENTICATED_OPERATOR,
+                PrincipalType.HUMAN_OPERATOR,
+            )
         return self.principal_type in (
             PrincipalType.LOCAL_PROCESS,
             PrincipalType.AUTHENTICATED_OPERATOR,
-            PrincipalType.HUMAN_OPERATOR,
         )
 
     @property
@@ -1602,8 +1615,8 @@ class CallerContext:
             return False
         if self.is_trusted_operator:
             return True
-        if self.principal_type == PrincipalType.HUMAN_APPROVER:
-            return self.has_scope("crossings:approve")
+        if self.principal_type in (PrincipalType.HUMAN_APPROVER, PrincipalType.HUMAN_OPERATOR):
+            return self.has_scope("crossings:approve") or self.has_scope("approvals:resolve")
         return False
 
     def has_scope(self, scope: str) -> bool:
@@ -1743,11 +1756,7 @@ class CallerContext:
                     f"Credential for '{self.principal_id}' is expired, future-dated, "
                     "or issued by an untrusted issuer"
                 )
-        if (
-            expected_session_id is not None
-            and self.session_id is not None
-            and self.session_id != expected_session_id
-        ):
+        if expected_session_id is not None and self.session_id != expected_session_id:
             raise IdentitySecurityError(
                 f"Session mismatch: credential bound to '{self.session_id}', "
                 f"used in '{expected_session_id}'"
@@ -2223,6 +2232,8 @@ class MTLSPrincipalRegistry:
             trust_domain=binding.trust_domain,
             revoked=binding.revoked,
             expires_at=binding.expires_at,
+            tenant_id=normalize_tenant_id(binding.tenant_id),
+            org_id=binding.org_id,
         )
         with self._lock:
             for existing_pid, existing in self._bindings.items():
@@ -2282,6 +2293,8 @@ class MTLSPrincipalRegistry:
                     expires_at=(
                         float(raw["expires_at"]) if raw.get("expires_at") is not None else None
                     ),
+                    tenant_id=normalize_tenant_id(raw.get("tenant_id")),
+                    org_id=str(raw["org_id"]) if raw.get("org_id") is not None else None,
                 )
             )
         return reg
@@ -2313,6 +2326,8 @@ class MTLSPrincipalRegistry:
                 trust_domain=existing.trust_domain,
                 revoked=True,
                 expires_at=existing.expires_at,
+                tenant_id=existing.tenant_id,
+                org_id=existing.org_id,
             )
             self._record_event(
                 "principal_cert_revoked", principal_id=existing.principal_id, reason=reason
@@ -2372,6 +2387,8 @@ class MTLSPrincipalRegistry:
                 trust_domain=existing.trust_domain,
                 revoked=False,
                 expires_at=existing.expires_at,
+                tenant_id=existing.tenant_id,
+                org_id=existing.org_id,
             )
             self._bindings[clean] = updated
             self._record_event(
@@ -2530,6 +2547,20 @@ def resolve_http_caller_context(
                 cert_ag_low = {a.lower() for a in cert_binding.allowed_agents}
                 bound_agents = tuple(a for a in ctx.allowed_agents if a.lower() in cert_ag_low)
 
+            if (
+                cert_binding.tenant_id != DEFAULT_TENANT_ID
+                and ctx.tenant_id != DEFAULT_TENANT_ID
+                and cert_binding.tenant_id != ctx.tenant_id
+            ):
+                raise IdentitySecurityError(
+                    f"mTLS tenant mismatch: certificate bound to '{cert_binding.tenant_id}' "
+                    f"but token bound to '{ctx.tenant_id}'"
+                )
+            bound_tenant = (
+                cert_binding.tenant_id
+                if cert_binding.tenant_id != DEFAULT_TENANT_ID
+                else ctx.tenant_id
+            )
             return CallerContext(
                 principal_type=ctx.principal_type,
                 principal_id=cert_binding.principal_id,
@@ -2546,10 +2577,11 @@ def resolve_http_caller_context(
                 credential=ctx.credential,
                 initiating_principal_id=ctx.initiating_principal_id,
                 session_id=ctx.session_id,
-                tenant_id=cert_binding.tenant_id,
+                tenant_id=bound_tenant,
                 org_id=cert_binding.org_id or ctx.org_id,
                 team_id=ctx.team_id,
                 app_id=ctx.app_id,
+                roles=ctx.roles,
             )
         return ctx
 
@@ -2567,7 +2599,7 @@ def resolve_http_caller_context(
                 pubkey_pem=token_pubkey_pem,
                 hmac_secret=token_hmac_secret,
                 expected_issuer=expected_token_issuer,
-                expected_audience=expected_token_audience or header_audience,
+                expected_audience=expected_token_audience,
                 revocation_registry=rev_reg,
             )
             if client_identity and not ctx.is_agent_allowed(client_identity):
@@ -2721,6 +2753,30 @@ def resolve_http_caller_context(
                                 authenticated_delegatee_id=ctx.authenticated_identity,
                                 authenticated_delegator_id=ctx.delegated_by,
                                 audience=header_audience,
+                                expected_tenant_id=ctx.tenant_id,
+                            )
+                            effective_grant_scopes = tuple(
+                                dict.fromkeys(s for s in ctx.scopes if grant.has_scope(s))
+                            )
+                            new_allowed = tuple(grant.allowed_agents)
+                            ctx = CallerContext(
+                                principal_type=PrincipalType.DELEGATED_AGENT,
+                                principal_id=ctx.principal_id,
+                                authenticated=True,
+                                trust_domain=ctx.trust_domain,
+                                scopes=effective_grant_scopes,
+                                allowed_agents=new_allowed,
+                                delegated_by=grant.delegator_id,
+                                delegation_grant_id=grant.grant_id,
+                                claimed_identity=client_identity or None,
+                                authenticated_principal_id=ctx.authenticated_identity,
+                                delegation_grant=grant,
+                                audience=header_audience,
+                                tenant_id=ctx.tenant_id,
+                                org_id=ctx.org_id,
+                                team_id=ctx.team_id,
+                                app_id=ctx.app_id,
+                                roles=ctx.roles,
                             )
                     else:
                         # Dynamic delegation: strictly validate grant binding
@@ -2730,6 +2786,7 @@ def resolve_http_caller_context(
                                 authenticated_delegatee_id=ctx.authenticated_identity,
                                 authenticated_delegator_id=claimed_delegation,
                                 audience=header_audience,
+                                expected_tenant_id=ctx.tenant_id,
                             )
                         else:
                             active_grant = reg.find_active_grant(
@@ -2748,15 +2805,14 @@ def resolve_http_caller_context(
                                 authenticated_delegatee_id=ctx.authenticated_identity,
                                 authenticated_delegator_id=claimed_delegation,
                                 audience=header_audience,
+                                expected_tenant_id=ctx.tenant_id,
                             )
 
-                        # Scope attenuation: cannot receive more authority than granted
+                        # Scope & agent attenuation: grant's allowed_agents bounds the delegated ctx
                         effective_grant_scopes = tuple(
                             dict.fromkeys(s for s in ctx.scopes if grant.has_scope(s))
                         )
-                        new_allowed = tuple(
-                            dict.fromkeys((*ctx.allowed_agents, *grant.allowed_agents))
-                        )
+                        new_allowed = tuple(grant.allowed_agents)
                         ctx = CallerContext(
                             principal_type=PrincipalType.DELEGATED_AGENT,
                             principal_id=ctx.principal_id,
@@ -2770,6 +2826,11 @@ def resolve_http_caller_context(
                             authenticated_principal_id=ctx.authenticated_identity,
                             delegation_grant=grant,
                             audience=header_audience,
+                            tenant_id=ctx.tenant_id,
+                            org_id=ctx.org_id,
+                            team_id=ctx.team_id,
+                            app_id=ctx.app_id,
+                            roles=ctx.roles,
                         )
 
                 if client_identity and not ctx.is_agent_allowed(client_identity):
@@ -2898,7 +2959,7 @@ def resolve_http_caller_context(
                             audience=header_audience,
                         )
 
-                    allowed_tuple = tuple(dict.fromkeys((agent_name, *grant.allowed_agents)))
+                    allowed_tuple = tuple(grant.allowed_agents) or (agent_name,)
                     dev_scopes = tuple(
                         dict.fromkeys(s for s in DEFAULT_AGENT_SCOPES if grant.has_scope(s))
                     )
@@ -2966,6 +3027,15 @@ def resolve_http_caller_context(
     # In loopback mode without expected_token: fail closed on privileged scopes unless
     # unsafe dev override is explicitly enabled.
     if remote_addr in ("127.0.0.1", "::1", "localhost"):
+        if (
+            client_identity
+            and canonicalize_unicode(client_identity).strip().lower()
+            in _RESERVED_SYSTEM_IDENTIFIERS
+        ):
+            raise IdentitySecurityError(
+                f"Reserved system identifier '{client_identity}' cannot be claimed "
+                "without authentication"
+            )
         if allow_unauthenticated_loopback and not has_server_auth:
             return CallerContext(
                 principal_type=PrincipalType.LOCAL_PROCESS,

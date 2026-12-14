@@ -219,7 +219,7 @@ class LocalFSExecutor:
             raise ExecutorError("Constraint violation: read_only mode prohibits mutation")
 
         allowed_ext = constraints.get("allowed_extensions")
-        if isinstance(allowed_ext, list) and allowed_ext:
+        if isinstance(allowed_ext, (list, tuple, set, frozenset)) and allowed_ext:
             normalized_exts = {str(ext).lower() for ext in allowed_ext}
             if target.suffix.lower() not in normalized_exts:
                 exts_str = sorted(normalized_exts)
