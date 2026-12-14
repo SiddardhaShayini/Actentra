@@ -100,12 +100,15 @@ from actentra_core.observations import (
 )
 from actentra_core.policy import (
     POLICY_SCOPE_LEVELS,
+    PolicyEngine,
     PolicyValidationError,
+    ScopedPolicyBinding,
+    evaluate_scoped_policies,
     lint_policy,
     load_policy_yaml,
 )
 from actentra_core.receipts import GENESIS_HASH, ReceiptError, SessionRecord, verify_log
-from actentra_core.verdict import Decision, Verdict
+from actentra_core.verdict import VERDICT_PRECEDENCE, Decision, Verdict
 from actentra_core.version import get_version
 from actentra_executors.fs import LocalFSExecutor
 from actentra_executors.http import ScopedHTTPExecutor
@@ -176,6 +179,7 @@ class AppServices:
         self.boundary = boundary
         self.registry = executor_registry or ExecutorRegistry()
         self.approval_ttl_seconds = approval_ttl_seconds
+        self._scoped_engines: dict[str, PolicyEngine] = {}
         self.delegation_registry = delegation_registry or get_default_delegation_registry()
         self.checkpoint_anchor = checkpoint_anchor
         self.key_ring = key_ring
@@ -366,6 +370,48 @@ class AppServices:
         return snapshot
 
     # --- 2. Crossing Submission & Lifecycle ---
+
+    def _evaluate_with_scoped_policies(self, envelope: ActionEnvelope) -> Decision:
+        """Evaluate base boundary policy and any active scoped policies (deny-overrides)."""
+        base_dec = self.boundary.engine.evaluate(envelope)
+        active_rows = self.boundary.receipt_store.list_policy_versions(
+            tenant_id=envelope.tenant_id,
+            status="active",
+        )
+        bindings: list[ScopedPolicyBinding] = []
+        for row in active_rows:
+            lvl = str(row.get("scope_level", ""))
+            tgt = str(row.get("scope_target", "*"))
+            if (
+                lvl == "organization"
+                or (lvl == "tenant" and tgt in ("*", envelope.tenant_id))
+                or (lvl == "agent" and tgt in ("*", envelope.agent.id))
+                or lvl in ("team", "application", "environment")
+                and tgt == "*"
+            ):
+                try:
+                    pack = load_policy_yaml(str(row["yaml_text"]))
+                    bindings.append(
+                        ScopedPolicyBinding(scope_level=lvl, scope_target=tgt, pack=pack)
+                    )
+                except Exception:
+                    return Decision(
+                        verdict=Verdict.DENY,
+                        rule_id="policy:invalid-scoped-policy",
+                        reason="Active scoped policy failed validation; failing closed.",
+                        policy_version=base_dec.policy_version,
+                        canonical_hash=envelope.canonical_hash,
+                    )
+        if not bindings:
+            return base_dec
+        scoped_dec = evaluate_scoped_policies(
+            envelope,
+            bindings,
+            engines=self._scoped_engines,
+        )
+        if VERDICT_PRECEDENCE[scoped_dec.verdict] > VERDICT_PRECEDENCE[base_dec.verdict]:
+            return scoped_dec
+        return base_dec
 
     def submit_crossing(
         self,
@@ -691,7 +737,7 @@ class AppServices:
                 conflict_resp["error"] = conflict_decision.reason
                 return conflict_resp
 
-        decision = self.boundary.engine.evaluate(envelope)
+        decision = self._evaluate_with_scoped_policies(envelope)
 
         # Invariant I5: Persist immutable decision record before any execution
         self.boundary.receipt_store.record_decision(envelope, decision)
@@ -1910,7 +1956,7 @@ class AppServices:
                     "crossing_id": crossing_id,
                 }
 
-        decision = self.boundary.engine.evaluate(envelope)
+        decision = self._evaluate_with_scoped_policies(envelope)
         if decision.verdict == Verdict.ASK:
             # Crossing was approved by human operator and verified in SQLite pending_approvals
             decision = Decision(
@@ -2009,6 +2055,7 @@ class AppServices:
         if dec_rec is None:
             return {"error": f"Crossing '{crossing_id}' not found", "code": "not_found"}
 
+        pending_approval = None
         if dec_rec.verdict not in ("allow", "allow_with_constraints"):
             p = self.boundary.receipt_store.get_pending_approval(crossing_id)
             if p is None or p.status != "approved":
@@ -2019,6 +2066,7 @@ class AppServices:
                     ),
                     "code": "not_permitted",
                 }
+            pending_approval = p
 
         outcome_rec = self.boundary.receipt_store.get_outcome_receipt(crossing_id)
         if outcome_rec is not None:
@@ -2032,6 +2080,13 @@ class AppServices:
             return {
                 "error": f"Crossing envelope for '{crossing_id}' missing from store",
                 "code": "not_found",
+            }
+
+        action_data = raw_env.get("action") or {}
+        if self.boundary.engine.frozen and str(action_data.get("verb", "")) != "read":
+            return {
+                "error": "System is frozen by kill switch; cannot claim non-read crossing",
+                "code": "frozen",
             }
 
         agent_data = raw_env.get("agent") or {}
@@ -2065,12 +2120,28 @@ class AppServices:
             executor_principal = caller_context.principal_id
 
         try:
+            if pending_approval is not None:
+                if pending_approval.canonical_hash != raw_env["canonical_hash"]:
+                    return {
+                        "error": f"Approval hash mismatch for crossing '{crossing_id}'",
+                        "code": "not_permitted",
+                    }
+                consumed_ok = self.boundary.receipt_store.claim_approval_for_execution(
+                    crossing_id,
+                    tenant_id=str(raw_env.get("tenant_id") or dec_rec.tenant_id or "default"),
+                )
+                if not consumed_ok:
+                    return {
+                        "error": f"Approval for crossing '{crossing_id}' could not be consumed",
+                        "code": "not_permitted",
+                    }
             claim = self.boundary.receipt_store.issue_execution_claim(
                 crossing_id=crossing_id,
                 executor_principal_id=executor_principal,
                 session_id=raw_env["session_id"],
                 canonical_hash=raw_env["canonical_hash"],
                 ttl_seconds=ttl_seconds,
+                approval_or_warrant_id=crossing_id if pending_approval is not None else None,
             )
             return {
                 "claim_id": claim.claim_id,
@@ -2308,8 +2379,7 @@ class AppServices:
         if raw_env is None:
             return {"error": f"Crossing '{crossing_id}' not found in store", "code": "not_found"}
 
-        # Inspect decision constraints by reconstructing envelope and evaluating
-        dec_constraints: dict[str, Any] = {}
+        # Inspect decision constraints by reconstructing envelope and evaluating (fail closed)
         try:
             action_data = raw_env.get("action") or {}
             agent_data = raw_env.get("agent") or {}
@@ -2327,11 +2397,15 @@ class AppServices:
                 agent_id=str(agent_data.get("id", "http-client")),
                 provenance=prov_items,
                 crossing_id=crossing_id,
+                tenant_id=str(raw_env.get("tenant_id") or dec_rec.tenant_id or "default"),
             )
-            eval_dec = self.boundary.engine.evaluate(env)
+            eval_dec = self.boundary.engine.evaluate(env, record_rate_limit=False)
             dec_constraints = dict(eval_dec.constraints)
-        except Exception:
-            dec_constraints = {}
+        except Exception as exc:
+            return {
+                "error": f"Failed to re-evaluate policy constraints fail-closed: {exc}",
+                "code": "policy_evaluation_failed",
+            }
 
         executor_principal = "anonymous_executor"
         if caller_context is not None:
@@ -2396,10 +2470,7 @@ class AppServices:
                     ),
                     "code": "claim_invalid",
                 }
-            if (
-                executor_principal != "anonymous_executor"
-                and claim_rec.executor_principal_id != executor_principal
-            ):
+            if claim_rec.executor_principal_id != executor_principal:
                 return {
                     "error": (
                         f"Execution claim '{clean_claim_id}' was issued to executor "
@@ -4457,7 +4528,11 @@ class AppServices:
             expected_active_version_num=expected_active_version_num,
             reason=reason,
         )
-        if updated["scope_level"] == "tenant" and updated["scope_target"] == "*":
+        if (
+            updated["tenant_id"] == "default"
+            and updated["scope_level"] == "tenant"
+            and updated["scope_target"] == "*"
+        ):
             self.boundary.reload_policy(load_policy_yaml(updated["yaml_text"]))
         self._record_admin_audit(
             caller_context=caller_context,
@@ -4500,7 +4575,11 @@ class AppServices:
             expected_active_version_num=expected_active_version_num,
             reason=reason,
         )
-        if updated["scope_level"] == "tenant" and updated["scope_target"] == "*":
+        if (
+            updated["tenant_id"] == "default"
+            and updated["scope_level"] == "tenant"
+            and updated["scope_target"] == "*"
+        ):
             self.boundary.reload_policy(load_policy_yaml(updated["yaml_text"]))
         self._record_admin_audit(
             caller_context=caller_context,

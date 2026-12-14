@@ -1870,7 +1870,7 @@ class ReceiptStore:
         try:
             rows = conn.execute(
                 """
-                SELECT d.crossing_id, d.session_id, d.canonical_hash, d.policy_version
+                SELECT d.crossing_id, d.session_id, d.canonical_hash, d.policy_version, d.tenant_id
                 FROM receipts d
                 WHERE d.record_type = 'decision'
                   AND d.verdict IN ('allow', 'allow_with_constraints')
@@ -1878,6 +1878,11 @@ class ReceiptStore:
                       SELECT 1 FROM receipts o
                       WHERE o.crossing_id = d.crossing_id
                         AND o.record_type = 'outcome'
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM action_lifecycle al
+                      WHERE al.crossing_id = d.crossing_id
+                        AND al.current_state IN ('created', 'authorized')
                   )
                 ORDER BY d.seq ASC;
                 """
@@ -1888,7 +1893,7 @@ class ReceiptStore:
             conn.close()
 
         recovered: list[ReceiptRecord] = []
-        for crossing_id, session_id, canonical_hash, policy_version in rows:
+        for crossing_id, session_id, canonical_hash, policy_version, tenant_id in rows:
             rec = self.record_outcome(
                 crossing_id=str(crossing_id),
                 session_id=str(session_id),
@@ -1896,6 +1901,7 @@ class ReceiptStore:
                 policy_version=str(policy_version),
                 status="unknown",
                 error="Recovered interrupted execution without outcome record",
+                tenant_id=str(tenant_id or "default"),
             )
             recovered.append(rec)
         return recovered
@@ -2083,6 +2089,10 @@ class ReceiptStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "DELETE FROM approval_decisions WHERE crossing_id = ?;",
+                (envelope.crossing_id,),
+            )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO pending_approvals (
@@ -4623,6 +4633,7 @@ class ReceiptStore:
         *,
         executor_principal_id: str,
         crossing_id: str,
+        session_id: str | None = None,
         canonical_hash: str | None = None,
         approval_or_warrant_id: str | None = None,
         result_digest: str | None = None,
@@ -4677,11 +4688,14 @@ class ReceiptStore:
                     f"'{claim.canonical_hash}', not '{canonical_hash}'"
                 )
 
-            # Check executor principal match
-            if (
-                executor_principal_id != "anonymous_executor"
-                and claim.executor_principal_id != executor_principal_id
-            ):
+            if session_id is not None and claim.session_id != session_id:
+                raise ExecutionClaimError(
+                    f"Execution claim '{claim_id}' was issued for session "
+                    f"'{claim.session_id}', not '{session_id}'"
+                )
+
+            # Check executor principal match (exact binding, no magic bypass)
+            if claim.executor_principal_id != executor_principal_id:
                 raise ExecutionClaimError(
                     f"Execution claim '{claim_id}' was issued to executor "
                     f"'{claim.executor_principal_id}', not caller '{executor_principal_id}'"
@@ -5157,10 +5171,17 @@ class ReceiptStore:
                         idempotency_key, principal_id, rec.crossing_id
                     )
 
-                # 4. Completed or failed -> replay cached result
-                conn.execute("COMMIT;")
-                get_global_metrics().increment("idempotency_cached_hits")
-                return rec
+                # 4. Completed or failed -> replay cached result only if not expired
+                if rec.is_expired:
+                    conn.execute(
+                        "DELETE FROM idempotency_records "
+                        "WHERE principal_id = ? AND idempotency_key = ?;",
+                        (principal_id, idempotency_key),
+                    )
+                else:
+                    conn.execute("COMMIT;")
+                    get_global_metrics().increment("idempotency_cached_hits")
+                    return rec
 
             # Fresh registration: insert as in_flight
             conn.execute(
@@ -6233,7 +6254,7 @@ class ReceiptStore:
             conn.execute("BEGIN IMMEDIATE;")
             in_flight_actions = conn.execute(
                 "SELECT crossing_id, current_state FROM action_lifecycle "
-                "WHERE current_state IN ('executing', 'verification_pending');"
+                "WHERE current_state IN ('claimed', 'executing', 'verification_pending');"
             ).fetchall()
             now_iso = utc_now_iso()
             for cid, st in in_flight_actions:

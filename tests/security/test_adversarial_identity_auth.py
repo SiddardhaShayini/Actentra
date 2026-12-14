@@ -59,16 +59,15 @@ class TestIdentityAndAuthControls:
                 allow_unauthenticated_loopback=False,
             )
 
-    def test_finding_reserved_system_id_allowed_in_unauthenticated_loopback(self) -> None:
-        """CONFIRMED FINDING: unauthenticated loopback caller can claim reserved ID 'system'."""
-        ctx = resolve_http_caller_context(
-            headers={"x-actentra-identity": "system"},
-            expected_token=None,
-            remote_addr="127.0.0.1",
-            allow_unauthenticated_loopback=True,
-        )
-        assert ctx.principal_id == "system"
-        assert ctx.authenticated is True
+    def test_reserved_system_id_blocked_in_unauthenticated_loopback(self) -> None:
+        """REMEDIATED F-07: unauthenticated loopback rejects reserved ID 'system'."""
+        with pytest.raises(IdentitySecurityError, match="Reserved system identifier"):
+            resolve_http_caller_context(
+                headers={"x-actentra-identity": "system"},
+                expected_token=None,
+                remote_addr="127.0.0.1",
+                allow_unauthenticated_loopback=True,
+            )
 
     def test_oidc_rejects_alg_none_and_hs256_confusion(self) -> None:
         priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -112,8 +111,8 @@ class TestIdentityAndAuthControls:
                 expected_audience="actentra",
             )
 
-    def test_finding_mtls_overwrites_tenant_id_and_strips_roles(self) -> None:
-        """CONFIRMED FINDING: _bind_transport_identity drops tenant_id, org_id, and roles."""
+    def test_mtls_preserves_tenant_id_and_roles(self) -> None:
+        """REMEDIATED F-01: _bind_transport_identity preserves tenant_id, org_id, and roles."""
         cert_fp = f"sha256:{hashlib.sha256(b'dummy-cert').hexdigest()}"
         mtls_reg = MTLSPrincipalRegistry()
         mtls_reg.register_binding(
@@ -157,12 +156,41 @@ class TestIdentityAndAuthControls:
             ),
             remote_addr="10.0.0.5",
         )
-        # Reproduces bug: tenant_id downgraded to "default" and roles stripped to ()
-        assert ctx.tenant_id == "default"
-        assert ctx.roles == ()
+        assert ctx.tenant_id == "tenant-acme"
+        assert ctx.org_id == "org-acme"
+        assert ctx.roles == ("security_admin",)
 
-    def test_finding_delegation_allowed_agents_union_instead_of_intersection(self) -> None:
-        """CONFIRMED FINDING: resolve_http_caller_context unions allowed_agents."""
+        token_records["tok-other"] = CallerContext(
+            principal_id="alice",
+            principal_type=PrincipalType.HUMAN_OPERATOR,
+            authenticated=True,
+            trust_domain="token",
+            scopes=("crossings:read",),
+            allowed_agents=("*",),
+            tenant_id="tenant-other",
+            roles=("security_admin",),
+        )
+        with pytest.raises(IdentitySecurityError, match="tenant mismatch"):
+            resolve_http_caller_context(
+                headers={"authorization": "Bearer tok-other"},
+                token_principals=token_records,
+                cert_registry=mtls_reg,
+                client_cert=CertificateIdentity(
+                    sha256_fingerprint=cert_fp,
+                    subject_cn="alice",
+                    issuer_cn="ca",
+                    issuer_dn="CN=ca",
+                    san_uris=(),
+                    san_dns=(),
+                    serial_number="1",
+                    not_valid_before=now - timedelta(days=1),
+                    not_valid_after=now + timedelta(days=30),
+                ),
+                remote_addr="10.0.0.5",
+            )
+
+    def test_delegation_allowed_agents_attenuated(self) -> None:
+        """REMEDIATED F-02: resolve_http_caller_context does not retain '*' from base ctx."""
         op_ctx = CallerContext(
             principal_id="op-1",
             principal_type=PrincipalType.HUMAN_OPERATOR,
@@ -199,12 +227,13 @@ class TestIdentityAndAuthControls:
             delegation_registry=reg,
             remote_addr="127.0.0.1",
         )
-        # Reproduces bug: "*" from token_records is retained alongside "restricted-agent"
-        assert "*" in ctx.allowed_agents
-        assert ctx.is_agent_allowed("any-arbitrary-agent") is True
+        assert ctx.allowed_agents == ("restricted-agent",)
+        assert ctx.is_agent_allowed("any-arbitrary-agent") is False
 
-    def test_finding_delegation_grant_signature_excludes_tenant_id(self) -> None:
-        """CONFIRMED FINDING: tenant_id & cross_tenant_allowed omitted from signature."""
+    def test_delegation_grant_signature_covers_tenant_id(self) -> None:
+        """REMEDIATED F-03: tenant_id & cross_tenant_allowed covered by Ed25519 signature."""
+        import dataclasses
+
         priv_pem, pub_pem = _ed25519_pair()
         op_ctx = CallerContext(
             principal_id="op-1",
@@ -222,15 +251,13 @@ class TestIdentityAndAuthControls:
             allowed_agents=("agent-1",),
             ttl_seconds=300,
         )
-        import dataclasses
-
         tampered = dataclasses.replace(
             grant,
             tenant_id="victim-tenant",
             cross_tenant_allowed=True,
         )
         ok, _ = verify_signed_delegation_grant(tampered, pubkey_pem=pub_pem)
-        assert ok is True
+        assert ok is False
 
     def test_finding_untrusted_audience_header_fallback(self) -> None:
         """CONFIRMED FINDING: x-actentra-audience header used as expected_audience when None."""
@@ -276,8 +303,8 @@ class TestIdentityAndAuthControls:
         )
         assert ctx.delegation_grant_id == grant.grant_id
 
-    def test_finding_human_operator_empty_roles_is_trusted_operator_and_approver(self) -> None:
-        """CONFIRMED FINDING: HUMAN_OPERATOR with roles=() gets is_trusted_operator=True."""
+    def test_human_operator_empty_roles_not_trusted_operator_or_approver(self) -> None:
+        """REMEDIATED F-05: HUMAN_OPERATOR with roles=() does not get operator/approver."""
         ctx = CallerContext(
             principal_id="basic-user",
             principal_type=PrincipalType.HUMAN_OPERATOR,
@@ -286,12 +313,12 @@ class TestIdentityAndAuthControls:
             scopes=("crossings:read",),
             roles=(),
         )
-        assert ctx.is_trusted_operator is True
-        assert ctx.is_approver is True
-        assert ctx.is_agent_allowed("any-agent") is True
+        assert ctx.is_trusted_operator is False
+        assert ctx.is_approver is False
+        assert ctx.is_agent_allowed("any-agent") is False
 
-    def test_finding_validate_lifecycle_skips_session_check_when_none(self) -> None:
-        """CONFIRMED FINDING: validate_lifecycle skips expected_session_id if None."""
+    def test_validate_lifecycle_enforces_session_check_when_none(self) -> None:
+        """REMEDIATED F-06: validate_lifecycle rejects session_id=None when expected."""
         ctx = CallerContext(
             principal_id="agent-1",
             principal_type=PrincipalType.AUTHENTICATED_AGENT,
@@ -299,10 +326,11 @@ class TestIdentityAndAuthControls:
             trust_domain="token",
             session_id=None,
         )
-        ctx.validate_lifecycle(expected_session_id="sess-specific-123")
+        with pytest.raises(IdentitySecurityError, match="Session mismatch"):
+            ctx.validate_lifecycle(expected_session_id="sess-specific-123")
 
-    def test_finding_register_grant_zero_ttl_creates_non_expiring_grant(self) -> None:
-        """CONFIRMED FINDING: ttl_seconds <= 0 creates a non-expiring grant."""
+    def test_register_grant_zero_ttl_rejected(self) -> None:
+        """REMEDIATED F-08: ttl_seconds <= 0 raises IdentitySecurityError."""
         op_ctx = CallerContext(
             principal_id="op-1",
             principal_type=PrincipalType.HUMAN_OPERATOR,
@@ -312,20 +340,21 @@ class TestIdentityAndAuthControls:
             allowed_agents=("*",),
         )
         reg = DelegationRegistry()
-        grant = reg.register_grant(
-            delegator=op_ctx,
-            delegatee_id="agent-1",
-            scopes=("crossings:execute",),
-            allowed_agents=("agent-1",),
-            ttl_seconds=0,
-        )
-        assert grant.expires_at is None
-        assert grant.is_valid(at_time=time.time() + 10_000_000) is True
+        with pytest.raises(IdentitySecurityError, match="ttl_seconds must be positive"):
+            reg.register_grant(
+                delegator=op_ctx,
+                delegatee_id="agent-1",
+                scopes=("crossings:execute",),
+                allowed_agents=("agent-1",),
+                ttl_seconds=0,
+            )
 
-    def test_finding_consume_execution_claim_anonymous_executor_and_session_bypass(
+    def test_consume_execution_claim_blocks_anonymous_executor_and_session_mismatch(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: anonymous_executor bypasses executor binding & session_id."""
+        """REMEDIATED F-11: anonymous_executor bypass blocked & session_id enforced."""
+        from actentra_core.claims import ExecutionClaimError
+
         store = ReceiptStore(tmp_path / "receipts.db")
         claim = store.issue_execution_claim(
             crossing_id="cross-1",
@@ -334,10 +363,35 @@ class TestIdentityAndAuthControls:
             canonical_hash="sha256:abc",
             ttl_seconds=300.0,
         )
+        with pytest.raises(ExecutionClaimError, match="issued to executor"):
+            store.consume_execution_claim(
+                claim.claim_id,
+                executor_principal_id="anonymous_executor",
+                crossing_id="cross-1",
+                canonical_hash="sha256:abc",
+            )
+        with pytest.raises(ExecutionClaimError, match="issued for session"):
+            store.consume_execution_claim(
+                claim.claim_id,
+                executor_principal_id="trusted-executor-1",
+                crossing_id="cross-1",
+                session_id="sess-B",
+                canonical_hash="sha256:abc",
+            )
         consumed = store.consume_execution_claim(
             claim.claim_id,
-            executor_principal_id="anonymous_executor",
+            executor_principal_id="trusted-executor-1",
             crossing_id="cross-1",
+            session_id="sess-A",
             canonical_hash="sha256:abc",
         )
         assert consumed.status == "consumed"
+        # Replay fails
+        with pytest.raises(ExecutionClaimError, match="already been consumed"):
+            store.consume_execution_claim(
+                claim.claim_id,
+                executor_principal_id="trusted-executor-1",
+                crossing_id="cross-1",
+                session_id="sess-A",
+                canonical_hash="sha256:abc",
+            )
