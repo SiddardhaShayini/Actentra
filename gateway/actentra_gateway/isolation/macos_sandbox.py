@@ -134,7 +134,6 @@ def _build_seatbelt_profile(
         "(allow process-info* (target same-sandbox))",
         "(allow mach-lookup "
         '(global-name "com.apple.system.opendirectoryd.libinfo"))',
-        '(allow mach-lookup (global-name "com.apple.mDNSResponder"))',
         "(allow file-read* " + " ".join(read_rules) + ")",
         "(allow file-map-executable " + " ".join(executable_rules) + ")",
         "(allow file-write* " + " ".join(write_rules) + ")",
@@ -143,6 +142,7 @@ def _build_seatbelt_profile(
         control_dir = _sbpl_literal(str(_resolved_path(profile.control_dir)))
         rules.append(f"(deny file-read* file-write* (subpath {control_dir}))")
     if profile.allow_network:
+        rules.append('(allow mach-lookup (global-name "com.apple.mDNSResponder"))')
         rules.append("(allow network-outbound)")
     return "\n".join(rules) + "\n"
 

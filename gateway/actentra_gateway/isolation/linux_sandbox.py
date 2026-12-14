@@ -66,8 +66,13 @@ _LANDLOCK_RW_MASK = (
     | _LANDLOCK_ACCESS_FS_WRITE_FILE
     | _LANDLOCK_ACCESS_FS_REMOVE_DIR
     | _LANDLOCK_ACCESS_FS_REMOVE_FILE
+    | _LANDLOCK_ACCESS_FS_MAKE_CHAR
     | _LANDLOCK_ACCESS_FS_MAKE_DIR
     | _LANDLOCK_ACCESS_FS_MAKE_REG
+    | _LANDLOCK_ACCESS_FS_MAKE_SOCK
+    | _LANDLOCK_ACCESS_FS_MAKE_FIFO
+    | _LANDLOCK_ACCESS_FS_MAKE_BLOCK
+    | _LANDLOCK_ACCESS_FS_MAKE_SYM
 )
 
 
@@ -376,6 +381,23 @@ class LinuxNamespaceSandbox:
         if profile.control_dir is not None:
             profile.control_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(profile.control_dir, 0o700)
+            ctrl_resolved = profile.control_dir.resolve()
+            for candidate in (
+                profile.workspace_root,
+                profile.temp_dir,
+                profile.sqlite_db_path.parent if profile.sqlite_db_path is not None else None,
+            ):
+                if candidate is not None:
+                    cand_resolved = candidate.resolve()
+                    if (
+                        ctrl_resolved == cand_resolved
+                        or cand_resolved in ctrl_resolved.parents
+                        or ctrl_resolved in cand_resolved.parents
+                    ):
+                        raise SandboxViolationError(
+                            f"control_dir '{ctrl_resolved}' must not overlap "
+                            f"worker path '{cand_resolved}'"
+                        )
 
         ro_paths: list[Path] = [
             Path("/usr"),
