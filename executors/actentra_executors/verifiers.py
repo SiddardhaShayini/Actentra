@@ -69,6 +69,27 @@ class WorkspaceFileVerifier:
             )
         raw_path = clean[5:]
         try:
+            canon_logical = canonicalize_windows_path(
+                raw_path,
+                base_dir=self._workspace_root,
+                resolve_fs=False,
+            )
+        except CanonicalizationError as exc:
+            raise ObservationError(f"Path outside workspace or malformed: {exc}") from exc
+
+        logical_target = Path(
+            canon_logical.replace("/", "\\") if os.name == "nt" else canon_logical
+        )
+        try:
+            logical_target.relative_to(self._root_path)
+        except ValueError as exc:
+            raise ObservationError(
+                f"Path {raw_path!r} resolved outside workspace root {self._workspace_root}"
+            ) from exc
+        if os.path.islink(logical_target):
+            return logical_target, f"path:{canon_logical}"
+
+        try:
             canon = canonicalize_windows_path(
                 raw_path,
                 base_dir=self._workspace_root,
