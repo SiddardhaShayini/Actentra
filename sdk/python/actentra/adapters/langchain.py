@@ -76,7 +76,7 @@ class LangChainToolWrapper:
         user_goal: str | None = None,
         caller_context: CallerContext | None = None,
         input_schema: dict[str, Any] | None = None,
-        allow_underlying_access: bool = True,
+        allow_underlying_access: bool = False,
     ) -> None:
         if input_schema is not None:
             validate_schema_definition(input_schema)
@@ -187,7 +187,8 @@ class LangChainToolWrapper:
         args_dict = self._normalize_args(input, kwargs)
         resource = self.resource_fn(args_dict)
 
-        extra_call_kwargs = dict(kwargs)
+        exec_input = args_dict if isinstance(input, dict) else input
+        extra_call_kwargs = {} if isinstance(input, dict) else dict(kwargs)
         if config is not None:
             extra_call_kwargs["config"] = config
 
@@ -216,7 +217,7 @@ class LangChainToolWrapper:
         return self._boundary.execute_request(
             adapter_req,
             input_schema=self._input_schema,
-            fn=lambda _env, _dec: self._execute_underlying(input, extra_call_kwargs),
+            fn=lambda _env, _dec: self._execute_underlying(exec_input, extra_call_kwargs),
             caller_context=effective_ctx,
             raise_on_postcondition_failure=True,
         )
@@ -242,7 +243,7 @@ def wrap_langchain_tool(
     user_goal: str | None = None,
     caller_context: CallerContext | None = None,
     input_schema: dict[str, Any] | None = None,
-    allow_underlying_access: bool = True,
+    allow_underlying_access: bool = False,
 ) -> LangChainToolWrapper:
     """Convenience helper to wrap a LangChain tool with an Actentra Boundary."""
     return LangChainToolWrapper(

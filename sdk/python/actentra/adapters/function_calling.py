@@ -97,7 +97,8 @@ _INTERPRETER_EVAL_FLAGS: dict[str, frozenset[str]] = {
 }
 _SQL_QUALIFIED_TABLE_RE = re.compile(
     r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+"
-    r"([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)",
+    r"(?:[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?)\s*\.\s*"
+    r"(?:[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?)",
     re.IGNORECASE,
 )
 _RESOURCE_SENSITIVE_TOOLS: frozenset[str] = frozenset(
@@ -164,12 +165,28 @@ def _validate_exec_tokens(tokens: list[str], tool_name: str) -> str:
             f"Unsafe executable token {prog!r} in execution tool {tool_name!r}"
         )
     prog_base = os.path.basename(prog).lower()
-    eval_flags = _INTERPRETER_EVAL_FLAGS.get(prog_base)
+    prog_stem = prog_base[:-4] if prog_base.endswith(".exe") else prog_base
+    prog_family = re.sub(r"\d+(?:\.\d+)*$", "", prog_stem)
+    eval_flags = _INTERPRETER_EVAL_FLAGS.get(prog_base) or _INTERPRETER_EVAL_FLAGS.get(
+        prog_family
+    )
     if eval_flags is not None:
         for arg in tokens[1:]:
-            if arg.strip().lower() in eval_flags:
+            arg_low = arg.strip().lower()
+            if arg_low in eval_flags:
                 raise ValueError(
                     f"Inline interpreter command flag {arg!r} for {prog_base!r} is not "
+                    f"permitted without explicit custom resource_fn/tool_mapper"
+                )
+            # Combined short flags such as -ic, -lc, -ec when -c or -e is disallowed
+            if (
+                arg_low.startswith("-")
+                and not arg_low.startswith("--")
+                and len(arg_low) > 2
+                and any(f"-{ch}" in eval_flags for ch in arg_low[1:])
+            ):
+                raise ValueError(
+                    f"Inline interpreter combined flag {arg!r} for {prog_base!r} is not "
                     f"permitted without explicit custom resource_fn/tool_mapper"
                 )
     for arg in tokens[1:]:
@@ -448,7 +465,14 @@ def _strict_json_loads_no_duplicates(raw_text: str) -> Any:
             out[k] = v
         return out
 
-    return json.loads(raw_text, object_pairs_hook=_reject_dup_keys)
+    def _reject_non_finite(val: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant {val!r} is not permitted")
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_reject_dup_keys,
+        parse_constant=_reject_non_finite,
+    )
 
 
 class FunctionCallAdapter:
