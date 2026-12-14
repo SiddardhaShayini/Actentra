@@ -8,7 +8,6 @@ Implements Phase 4 delegation capabilities.
 from __future__ import annotations
 
 import base64
-import contextlib
 import fnmatch
 import threading
 from dataclasses import dataclass
@@ -184,14 +183,22 @@ def verify_warrant(
             f"Warrant holder mismatch (expected '{expected_holder}', got '{warrant.holder}')",
         )
 
-    # Check expiration
+    # Check expiration (fail closed on malformed or naive timestamps)
     now_dt = datetime.now(UTC)
-    if current_time_iso:
-        with contextlib.suppress(ValueError):
+    if current_time_iso is not None:
+        if not isinstance(current_time_iso, str) or not current_time_iso.strip():
+            return False, "Malformed current_time_iso"
+        try:
             now_dt = datetime.fromisoformat(current_time_iso.replace("Z", "+00:00"))
+        except ValueError as exc:
+            return False, f"Malformed current_time_iso: {exc}"
+        if now_dt.tzinfo is None:
+            return False, "current_time_iso must be timezone-aware"
 
     try:
         exp_dt = datetime.fromisoformat(warrant.expires_at.replace("Z", "+00:00"))
+        if exp_dt.tzinfo is None:
+            return False, "Warrant expiration date must be timezone-aware"
         if now_dt >= exp_dt:
             return False, f"Warrant expired at {warrant.expires_at}"
     except ValueError as exc:
