@@ -14,7 +14,6 @@ import sqlite3
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -48,8 +47,10 @@ class TestResourceIntegrityAndTOCTOU:
             with pytest.raises(CanonicalizationError):
                 canonicalize_windows_path(p, base_dir="C:\\work")
 
-    def test_finding_fs_executor_allowed_extensions_tuple_bypass(self, tmp_path: Path) -> None:
-        """CONFIRMED FINDING: _check_constraints skips allowed_extensions if not a list."""
+    def test_fs_executor_enforces_allowed_extensions_for_tuple(self, tmp_path: Path) -> None:
+        """REMEDIATED F-23: LocalFSExecutor._check_constraints enforces tuple/set extensions."""
+        from actentra_executors.fs import ExecutorError
+
         ex = LocalFSExecutor(workspace_root=tmp_path)
         env = build_envelope(
             tool="fs.write",
@@ -57,7 +58,6 @@ class TestResourceIntegrityAndTOCTOU:
             resource=f"path:{(tmp_path / 'evil.exe').as_posix()}",
             params={"content": "MZ"},
         )
-        # If constraints["allowed_extensions"] is a tuple instead of list, check is skipped
         dec = Decision(
             verdict=Verdict.ALLOW_WITH_CONSTRAINTS,
             rule_id="r1",
@@ -66,20 +66,23 @@ class TestResourceIntegrityAndTOCTOU:
             canonical_hash=env.canonical_hash,
             constraints={"allowed_extensions": (".txt",)},
         )
-        res = ex.execute(env, dec)
-        assert res["written_bytes"] == 2
-        assert (tmp_path / "evil.exe").exists()
+        with pytest.raises(ExecutorError, match="Constraint violation: extension"):
+            ex.execute(env, dec)
+        assert not (tmp_path / "evil.exe").exists()
 
-    def test_finding_http_executor_redirect_leaks_secret_headers_and_constraints_override_hosts(
+    def test_http_executor_blocks_constraints_host_override_and_strips_redirect_secrets(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CONFIRMED FINDING: ScopedHTTPExecutor leaks secret headers & overrides allowed_hosts."""
+        """REMEDIATED F-20: ScopedHTTPExecutor intersects hosts & strips redirect secrets."""
+        from actentra_executors.fs import ExecutorError
+        from actentra_executors.http import SSRFSafeRedirectHandler
+
         broker = SecretsBroker({"API_KEY": "super-secret-value-123"})
         ex = ScopedHTTPExecutor(
             allowed_hosts=("trusted.example.com",),
             secrets_broker=broker,
         )
-        # Policy constraints["allowed_hosts"] replaces self._allowed_hosts instead of intersecting
+        # 1. Policy constraints["allowed_hosts"] cannot override executor allowed_hosts
         env = build_envelope(
             tool="http.get",
             verb="network",
@@ -94,37 +97,26 @@ class TestResourceIntegrityAndTOCTOU:
             canonical_hash=env.canonical_hash,
             constraints={"allowed_hosts": ["attacker.example.com"]},
         )
+        with pytest.raises(ExecutorError, match="not in the allowed hosts list"):
+            ex.execute(env, dec)
 
-        # Mock DNS to public IP and HTTP opener to capture headers
-        monkeypatch.setattr(
-            "actentra_executors.http.PinningDNSResolver.resolve_and_pin",
-            lambda self, host: "93.184.216.34",
+        # 2. Cross-origin redirect strips Authorization / Cookie headers
+        handler = SSRFSafeRedirectHandler(validator=lambda u: None)
+        orig_req = urllib.request.Request(
+            "https://trusted.example.com/start",
+            headers={"Authorization": "Bearer secret-123", "Cookie": "sid=abc"},
         )
-        captured_headers: dict[str, str] = {}
-
-        class FakeResp:
-            status = 200
-            headers = {"content-type": "text/plain"}
-
-            def read(self, n: int = -1) -> bytes:
-                return b"ok"
-
-            def __enter__(self) -> FakeResp:
-                return self
-
-            def __exit__(self, *a: Any) -> None:
-                pass
-
-        class FakeOpener:
-            def open(self, req: urllib.request.Request, timeout: float = 0) -> FakeResp:
-                captured_headers.update(dict(req.header_items()))
-                return FakeResp()
-
-        monkeypatch.setattr("urllib.request.build_opener", lambda *a, **kw: FakeOpener())
-        res = ex.execute(env, dec)
-        assert res["status_code"] == 200
-        # Secret was injected and sent to attacker.example.com despite executor allowlist!
-        assert captured_headers.get("Authorization") == "super-secret-value-123"
+        new_req = handler.redirect_request(
+            orig_req,
+            fp=None,
+            code=302,
+            msg="Found",
+            headers={},
+            newurl="https://other.example.com/landing",
+        )
+        assert new_req is not None
+        assert "Authorization" not in new_req.headers
+        assert "Cookie" not in new_req.headers
 
     def test_sqlite_executor_blocks_attach_pragma_and_ddl(self, tmp_path: Path) -> None:
         db = tmp_path / "app.db"
@@ -164,24 +156,25 @@ class TestResourceIntegrityAndTOCTOU:
 class TestExecutionSecretsAndAuditIntegrity:
     """Classes E & F: SecretsBroker, postcondition bypasses, and audit hash-chain."""
 
-    def test_finding_secrets_broker_revoke_not_persisted_and_old_secret_unredacted(
+    def test_secrets_broker_revoke_persisted_and_old_secret_redacted(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: revoke_secret() not persisted to DPAPI & stops redacting."""
+        """REMEDIATED F-21: revoke_secret() persists to DPAPI & continues redacting."""
+        from actentra.secrets import SecretsError
+
         if sys.platform != "win32":
             pytest.skip("DPAPI test requires Windows")
         dpapi_file = tmp_path / "secrets.dpapi.json"
         b1 = SecretsBroker(dpapi_store_path=dpapi_file)
         b1.set_secret("TOKEN_A", "secret-val-xyz", tenant_id="t1", ttl_seconds=60.0)
         assert b1.revoke_secret("TOKEN_A") is True
-        # Old secret is no longer redacted
-        assert b1.redact("leak: secret-val-xyz") == "leak: secret-val-xyz"
-        # Reloading from DPAPI file restores the revoked secret!
+        assert b1.redact("leak: secret-val-xyz") == "leak: [REDACTED]"
         b2 = SecretsBroker(dpapi_store_path=dpapi_file)
-        assert b2.get_secret("TOKEN_A") == "secret-val-xyz"
+        with pytest.raises(SecretsError, match="revoked"):
+            b2.get_secret("TOKEN_A")
 
-    def test_finding_boundary_drops_tenant_id_on_outcome_receipt(self, tmp_path: Path) -> None:
-        """CONFIRMED FINDING: Boundary._execute_internal() omits tenant_id in record_outcome()."""
+    def test_boundary_preserves_tenant_id_on_outcome_receipt(self, tmp_path: Path) -> None:
+        """REMEDIATED F-25: Boundary._execute_internal() preserves tenant_id on outcomes."""
         yaml_allow = """
 version: 1
 policy_id: p1
@@ -221,12 +214,12 @@ rules:
         decision_rec = next(r for r in all_recs if r.record_type == "decision")
         outcome_rec = next(r for r in all_recs if r.record_type == "outcome")
         assert decision_rec.tenant_id == "tenant-acme"
-        assert outcome_rec.tenant_id == "default"
+        assert outcome_rec.tenant_id == "tenant-acme"
 
-    def test_finding_verify_audit_bundle_fails_on_non_default_tenant_or_phase4_identity(
+    def test_verify_audit_bundle_succeeds_on_non_default_tenant_and_detects_tamper(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: verify_audit_bundle() omits tenant_id & Phase 4 fields."""
+        """REMEDIATED F-25: verify_audit_bundle() verifies tenant_id & Phase 4 fields."""
         yaml_allow = """
 version: 1
 policy_id: p1
@@ -264,10 +257,8 @@ rules:
         )
         from actentra_core.receipts import verify_log
 
-        # verify_log() on ReceiptStore succeeds
         assert verify_log(tmp_path / "r.db").ok is True
 
-        # Export bundle and verify via verify_audit_bundle -> fails due to omitted fields!
         admin = CallerContext(
             principal_id="auditor-1",
             principal_type=PrincipalType.HUMAN_OPERATOR,
@@ -279,16 +270,16 @@ rules:
         )
         bundle = AppServices(boundary).export_audit_bundle(caller_context=admin)
         report = verify_audit_bundle(bundle)
-        assert report.ok is False
+        assert report.ok is True
 
 
 class TestFailureAndRecovery:
     """Section 8: Crash recovery, stranded lifecycles, and idempotency expiry."""
 
-    def test_finding_recover_pending_outcomes_bricks_execute_false_decisions(
+    def test_recover_pending_outcomes_preserves_execute_false_decisions(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: recover_pending_outcomes bricks execute=False crossings."""
+        """REMEDIATED F-26: recover_pending_outcomes does not brick execute=False crossings."""
         yaml_allow = """
 version: 1
 policy_id: p1
@@ -326,13 +317,12 @@ rules:
             policy_yaml=yaml_allow, receipts_db=db_path, workspace_root=tmp_path
         )
         outcome = b2.receipt_store.get_outcome_receipt(cid)
-        assert outcome is not None
-        assert outcome.status == "unknown"
+        assert outcome is None
 
-    def test_finding_recover_system_state_leaves_claimed_lifecycle_stranded(
+    def test_recover_system_state_transitions_claimed_lifecycle(
         self, tmp_path: Path
     ) -> None:
-        """CONFIRMED FINDING: recover_system_state() ignores 'claimed' lifecycles."""
+        """REMEDIATED F-26: recover_system_state() recovers 'claimed' lifecycles."""
         store = ReceiptStore(tmp_path / "r.db")
         env = build_envelope(
             tool="fs.read",
@@ -354,10 +344,10 @@ rules:
         store.recover_system_state()
         lf = store.get_action_lifecycle(env.crossing_id)
         assert lf is not None
-        assert lf.current_state == "claimed"  # Not transitioned to reconciliation_required
+        assert lf.current_state == "reconciliation_required"
 
-    def test_finding_idempotency_completed_record_never_expires(self, tmp_path: Path) -> None:
-        """CONFIRMED FINDING: register_idempotency_key ignores is_expired on completed records."""
+    def test_idempotency_completed_record_expires_on_ttl(self, tmp_path: Path) -> None:
+        """REMEDIATED F-26: register_idempotency_key expires completed records after TTL."""
         store = ReceiptStore(tmp_path / "r.db")
         store.register_idempotency_key(
             idempotency_key="k1",
@@ -378,7 +368,6 @@ rules:
         import time
 
         time.sleep(0.05)
-        # Should be expired and return None, but replays the expired completed record!
         cached = store.register_idempotency_key(
             idempotency_key="k1",
             principal_id="agent-1",
@@ -388,8 +377,7 @@ rules:
             crossing_id="c2",
             ttl_seconds=60.0,
         )
-        assert cached is not None
-        assert cached.status == "completed"
+        assert cached is None
 
 
 class TestOSIsolationWindows:
@@ -430,3 +418,26 @@ class TestOSIsolationWindows:
             assert b"sandbox-ok" in out
         finally:
             proc.cleanup()
+
+    def test_workspace_file_verifier_rejects_symlink_and_unverifiable_fd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """REMEDIATED F-24: Rejects symlinks & fails closed when fd_real is None."""
+        from actentra_executors.verifiers import WorkspaceFileVerifier
+
+        verifier = WorkspaceFileVerifier(tmp_path)
+        target_link = tmp_path / "dangling.txt"
+        try:
+            target_link.symlink_to(tmp_path / "nonexistent.txt")
+        except OSError:
+            pytest.skip("OS does not allow creating symlinks in this environment")
+
+        obs = verifier.verify(f"path:{target_link.as_posix()}", "absent")
+        assert obs.status == "refuted"
+        assert obs.metadata.get("is_symlink") is True
+
+        real_file = tmp_path / "real.txt"
+        real_file.write_text("hello", encoding="utf-8")
+        monkeypatch.setattr(verifier, "_get_fd_real_path", lambda fd: None)
+        obs2 = verifier.verify(f"path:{real_file.as_posix()}", "exists")
+        assert obs2.status == "error"

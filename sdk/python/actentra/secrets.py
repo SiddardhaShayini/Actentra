@@ -154,6 +154,7 @@ class SecretsBroker:
         self._lock = threading.Lock()
         self._secrets: dict[str, str] = {}
         self._metadata: dict[str, SecretMetadata] = {}
+        self._redaction_values: set[str] = set()
         self._env_prefix = env_prefix
         self._dpapi_path = Path(dpapi_store_path) if dpapi_store_path is not None else None
         self._external_provider = external_provider
@@ -164,6 +165,8 @@ class SecretsBroker:
             for k, v in initial.items():
                 self._secrets[k] = v
                 self._metadata[k] = SecretMetadata(name=k)
+                if v:
+                    self._redaction_values.add(v)
 
     def _load_dpapi_file(self) -> None:
         assert self._dpapi_path is not None
@@ -173,18 +176,47 @@ class SecretsBroker:
             raise SecretsError(f"Unable to read DPAPI secrets store: {exc}") from exc
         if not isinstance(raw, dict):
             raise SecretsError("DPAPI secrets file root must be an object")
-        for name, b64_val in raw.items():
+        if "secrets" in raw and isinstance(raw["secrets"], dict):
+            secrets_map = raw["secrets"]
+            raw_meta = raw.get("metadata")
+            meta_map: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+        else:
+            secrets_map = raw
+            meta_map = {}
+
+        for name, b64_val in secrets_map.items():
             if not isinstance(name, str) or not isinstance(b64_val, str):
                 raise SecretsError("Invalid entry in DPAPI secrets file")
             decrypted = dpapi_unprotect(base64.b64decode(b64_val.encode("ascii")))
-            self._secrets[name] = decrypted.decode("utf-8")
+            val = decrypted.decode("utf-8")
+            self._secrets[name] = val
+            if val:
+                self._redaction_values.add(val)
+
+        for name, m in meta_map.items():
+            if isinstance(name, str) and isinstance(m, dict):
+                self._metadata[name] = SecretMetadata(
+                    name=str(m.get("name", name)),
+                    tenant_id=str(m.get("tenant_id", "default")),
+                    allowed_tools=tuple(str(t) for t in m.get("allowed_tools", ("*",))),
+                    expires_at=(
+                        float(m["expires_at"]) if m.get("expires_at") is not None else None
+                    ),
+                    revoked=bool(m.get("revoked", False)),
+                    version=int(m.get("version", 1)),
+                )
 
     def _save_dpapi_file(self) -> None:
         assert self._dpapi_path is not None
         self._dpapi_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            name: base64.b64encode(dpapi_protect(val.encode("utf-8"))).decode("ascii")
-            for name, val in sorted(self._secrets.items())
+            "secrets": {
+                name: base64.b64encode(dpapi_protect(val.encode("utf-8"))).decode("ascii")
+                for name, val in sorted(self._secrets.items())
+            },
+            "metadata": {
+                name: meta.to_dict() for name, meta in sorted(self._metadata.items())
+            },
         }
         self._dpapi_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -217,6 +249,7 @@ class SecretsBroker:
             )
             self._secrets[name] = value
             self._metadata[name] = meta
+            self._redaction_values.add(value)
             if persist and self._dpapi_path is not None:
                 self._save_dpapi_file()
             return meta
@@ -248,6 +281,7 @@ class SecretsBroker:
             )
             self._secrets[name] = new_value
             self._metadata[name] = meta
+            self._redaction_values.add(new_value)
             if persist and self._dpapi_path is not None:
                 self._save_dpapi_file()
             return meta
@@ -267,7 +301,11 @@ class SecretsBroker:
                 revoked=True,
                 version=base.version,
             )
-            self._secrets.pop(name, None)
+            old_val = self._secrets.pop(name, None)
+            if old_val:
+                self._redaction_values.add(old_val)
+            if self._dpapi_path is not None:
+                self._save_dpapi_file()
             return True
 
     def get_metadata(self, name: str) -> SecretMetadata | None:
@@ -321,10 +359,12 @@ class SecretsBroker:
         return tuple(sorted(self._secrets.keys()))
 
     def redact(self, text: str) -> str:
-        """Scrub any known secret values from logs or error messages."""
+        """Scrub any known (including rotated/revoked) secret values from logs or errors."""
         redacted = text
+        with self._lock:
+            vals = set(self._secrets.values()) | self._redaction_values
         # Replace longest secrets first to avoid partial prefix leakage.
-        for val in sorted(self._secrets.values(), key=len, reverse=True):
+        for val in sorted(vals, key=len, reverse=True):
             if val and val in redacted:
                 redacted = redacted.replace(val, "[REDACTED]")
         return redacted

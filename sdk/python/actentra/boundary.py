@@ -532,10 +532,11 @@ class Boundary:
         return self._engine
 
     def reload_policy(self, pack: PolicyPack) -> None:
-        """Atomically replace the active PolicyEngine while preserving frozen state."""
+        """Atomically replace the active PolicyEngine while preserving frozen & budget store."""
         with self._lock:
             was_frozen = self._engine.frozen
             new_engine = PolicyEngine(pack)
+            new_engine.budget_tracker.set_receipt_store(self._store)
             if was_frozen:
                 new_engine.freeze()
             self._engine = new_engine
@@ -1424,6 +1425,7 @@ class Boundary:
                     status="failure",
                     error=str(exc),
                     evidence_status="locally_observed",
+                    tenant_id=envelope.tenant_id,
                 )
                 raise ActionBlockedError(exhausted_decision, envelope.crossing_id) from exc
 
@@ -1443,6 +1445,7 @@ class Boundary:
                 status="failure",
                 error="Canonical hash mismatch before execution",
                 evidence_status="locally_observed",
+                tenant_id=envelope.tenant_id,
             )
             raise ActionBlockedError(
                 Decision(
@@ -1485,6 +1488,7 @@ class Boundary:
                     error=err_msg,
                     reason="postcondition_substitution_rejected",
                     evidence_status="locally_observed",
+                    tenant_id=envelope.tenant_id,
                 )
                 raise PostconditionFailedError(None, "failure", err_msg)
             effective_claim = str(policy_post_claim)
@@ -1523,6 +1527,7 @@ class Boundary:
                     error=err_msg,
                     reason="postcondition_substitution_rejected",
                     evidence_status="locally_observed",
+                    tenant_id=envelope.tenant_id,
                 )
                 raise PostconditionFailedError(None, "failure", err_msg)
             effective_expected_digest = str(policy_expected_digest)
@@ -1552,6 +1557,7 @@ class Boundary:
                     error=err_msg,
                     reason="invalid_postcondition_semantics",
                     evidence_status="locally_observed",
+                    tenant_id=envelope.tenant_id,
                 )
                 raise PostconditionFailedError(None, "failure", err_msg) from exc
 
@@ -1609,6 +1615,7 @@ class Boundary:
                     error=err_label,
                     reason="execution_claim_failed",
                     evidence_status="locally_observed",
+                    tenant_id=envelope.tenant_id,
                 )
             with contextlib.suppress(Exception):
                 self._store.transition_action_state(
@@ -1679,6 +1686,7 @@ class Boundary:
                     error=err_label,
                     reason="indeterminate_remote_outcome",
                     evidence_status="unknown",
+                    tenant_id=envelope.tenant_id,
                 )
                 self._store.transition_action_state(
                     envelope.crossing_id,
@@ -1703,6 +1711,7 @@ class Boundary:
                     status="failure",
                     error=err_label,
                     evidence_status="locally_observed",
+                    tenant_id=envelope.tenant_id,
                 )
                 self._store.transition_action_state(
                     envelope.crossing_id,
@@ -1768,6 +1777,7 @@ class Boundary:
                 error=err_detail,
                 reason="http_error_response" if is_http_err else None,
                 evidence_status="locally_observed",
+                tenant_id=envelope.tenant_id,
             )
             self._store.transition_action_state(
                 envelope.crossing_id,
@@ -1821,6 +1831,7 @@ class Boundary:
                 ),
                 reason="postcondition_unverified",
                 evidence_status="unknown",
+                tenant_id=envelope.tenant_id,
             )
             self._store.transition_action_state(
                 envelope.crossing_id,
@@ -1908,6 +1919,7 @@ class Boundary:
                 result_hash=result_hash,
                 evidence_status="externally_verified",
                 observation=obs,
+                tenant_id=envelope.tenant_id,
             )
             self._store.transition_action_state(
                 envelope.crossing_id,
@@ -1986,6 +1998,7 @@ class Boundary:
                 reason="postcondition_refuted",
                 evidence_status="locally_observed",
                 observation=obs,
+                tenant_id=envelope.tenant_id,
             )
             self._store.transition_action_state(
                 envelope.crossing_id,
@@ -2036,6 +2049,7 @@ class Boundary:
                 reason=f"postcondition_{status_label}",
                 evidence_status=ev_status,
                 observation=obs,
+                tenant_id=envelope.tenant_id,
             )
             self._store.transition_action_state(
                 envelope.crossing_id,

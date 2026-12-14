@@ -951,6 +951,16 @@ def verify_audit_bundle(
             ts=str(r["ts"]),
             prev_hash=str(r["prev_hash"]),
             evidence_status=r.get("evidence_status"),
+            initiating_principal_id=r.get("initiating_principal_id"),
+            effective_principal_id=r.get("effective_principal_id"),
+            delegating_principal_id=r.get("delegating_principal_id"),
+            delegation_grant_id=r.get("delegation_grant_id"),
+            auth_method=r.get("auth_method"),
+            auth_assurance=r.get("auth_assurance"),
+            provenance_digest=r.get("provenance_digest"),
+            taint_level=r.get("taint_level"),
+            claimed_identity=r.get("claimed_identity"),
+            tenant_id=str(r.get("tenant_id", "default")),
         )
         if computed != str(r["entry_hash"]):
             errors.append(
