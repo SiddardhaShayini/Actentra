@@ -419,10 +419,8 @@ class TestOSIsolationWindows:
         finally:
             proc.cleanup()
 
-    def test_workspace_file_verifier_rejects_symlink_and_unverifiable_fd(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """REMEDIATED F-24: Rejects symlinks & fails closed when fd_real is None."""
+    def test_workspace_file_verifier_rejects_symlink(self, tmp_path: Path) -> None:
+        """REMEDIATED F-24: Rejects dangling/live symlinks before exists/is_file."""
         from actentra_executors.verifiers import WorkspaceFileVerifier
 
         verifier = WorkspaceFileVerifier(tmp_path)
@@ -436,8 +434,15 @@ class TestOSIsolationWindows:
         assert obs.status == "refuted"
         assert obs.metadata.get("is_symlink") is True
 
+    def test_workspace_file_verifier_fails_closed_when_fd_real_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """REMEDIATED F-24: Fails closed when _get_fd_real_path returns None."""
+        from actentra_executors.verifiers import WorkspaceFileVerifier
+
+        verifier = WorkspaceFileVerifier(tmp_path)
         real_file = tmp_path / "real.txt"
         real_file.write_text("hello", encoding="utf-8")
-        monkeypatch.setattr(verifier, "_get_fd_real_path", lambda fd: None)
-        obs2 = verifier.verify(f"path:{real_file.as_posix()}", "exists")
-        assert obs2.status == "error"
+        monkeypatch.setattr("actentra_executors.verifiers._get_fd_real_path", lambda fd: None)
+        obs = verifier.verify(f"path:{real_file.as_posix()}", "exists")
+        assert obs.status == "error"
