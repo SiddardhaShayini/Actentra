@@ -215,8 +215,8 @@ def test_p10_regression_ask_approved_claim_breaks_record_external_outcome(tmp_pa
         claim_id=claim_res["claim_id"],
         caller_context=agent_ctx,
     )
-    # BUG REPRODUCTION: Legitimate external outcome recording fails with not_permitted!
-    assert outcome_res["code"] == "not_permitted"
+    # Stage 11B (P10-REG-01): Legitimate external outcome recording succeeds with bound claim!
+    assert outcome_res["status"] == "recorded"
 
 
 def test_p10_new_cross_tenant_claim_and_outcome_bypass(tmp_path: Path) -> None:

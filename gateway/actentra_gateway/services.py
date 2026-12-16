@@ -2396,9 +2396,14 @@ class AppServices:
                 "code": "conflict",
             }
 
+        clean_claim_id = str(claim_id).strip() if claim_id is not None else None
+        pending_approval_record = None
         if dec_rec.verdict not in ("allow", "allow_with_constraints"):
-            p = self.boundary.receipt_store.get_pending_approval(crossing_id)
-            if p is None or p.status != "approved":
+            p = self.boundary.receipt_store.get_pending_approval(
+                crossing_id,
+                tenant_id=normalize_tenant_id(dec_rec.tenant_id),
+            )
+            if p is None:
                 return {
                     "error": (
                         f"Cannot record execution outcome for non-allowed decision "
@@ -2406,6 +2411,46 @@ class AppServices:
                     ),
                     "code": "not_permitted",
                 }
+            if p.status == "approved":
+                if p.expires_at <= time.time():
+                    return {
+                        "error": f"Approval for crossing '{crossing_id}' has expired",
+                        "code": "not_permitted",
+                    }
+            elif p.status == "consumed":
+                if not clean_claim_id:
+                    return {
+                        "error": (
+                            f"Consumed approval for crossing '{crossing_id}' requires "
+                            "the bound execution claim_id"
+                        ),
+                        "code": "claim_required",
+                    }
+                bound_claim = self.boundary.receipt_store.get_execution_claim(clean_claim_id)
+                if (
+                    bound_claim is None
+                    or bound_claim.crossing_id != crossing_id
+                    or bound_claim.approval_or_warrant_id != crossing_id
+                    or bound_claim.status != "issued"
+                    or bound_claim.is_expired()
+                ):
+                    return {
+                        "error": (
+                            f"Cannot record execution outcome: approval for '{crossing_id}' "
+                            "already consumed without matching active claim"
+                        ),
+                        "code": "not_permitted",
+                    }
+            else:
+                return {
+                    "error": (
+                        f"Cannot record execution outcome for non-allowed decision "
+                        f"(crossing_id={crossing_id}, verdict={dec_rec.verdict}, "
+                        f"approval_status={p.status})"
+                    ),
+                    "code": "not_permitted",
+                }
+            pending_approval_record = p
 
         raw_env = self.boundary.receipt_store.get_envelope(crossing_id)
         if raw_env is None:
@@ -2461,7 +2506,6 @@ class AppServices:
             or dec_constraints.get("strict_postconditions")
         )
 
-        clean_claim_id = str(claim_id).strip() if claim_id is not None else None
         if not clean_claim_id and (
             caller_context is not None
             or require_claim
@@ -2591,6 +2635,17 @@ class AppServices:
                     "code": code,
                 }
 
+        # Consume unconsumed 'approved' pending_approval atomically if not already claimed
+        if pending_approval_record is not None and pending_approval_record.status == "approved":
+            if not self.boundary.receipt_store.claim_approval_for_execution(
+                crossing_id,
+                tenant_id=normalize_tenant_id(dec_rec.tenant_id),
+            ):
+                return {
+                    "error": f"Approval for crossing '{crossing_id}' could not be consumed",
+                    "code": "not_permitted",
+                }
+
         # Validate and consume execution claim (Finding 5 & Phase 5)
         if clean_claim_id:
             try:
@@ -2598,6 +2653,7 @@ class AppServices:
                     clean_claim_id,
                     executor_principal_id=executor_principal,
                     crossing_id=crossing_id,
+                    session_id=str(raw_env.get("session_id", "")),
                     canonical_hash=raw_env["canonical_hash"],
                     result_digest=result_hash,
                     evidence_id=consumed_obs.observation_id if consumed_obs else None,
@@ -2655,6 +2711,7 @@ class AppServices:
                 reason=outcome_reason,
                 evidence_status=ev_status,
                 observation=consumed_obs,
+                tenant_id=str(raw_env.get("tenant_id") or dec_rec.tenant_id or "default"),
             )
         except Exception as exc:
             code = "conflict" if "already recorded" in str(exc).lower() else "record_failed"
