@@ -1,0 +1,79 @@
+name: Native OS Isolation Verification
+
+on:
+  push:
+    branches: [main, "security/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  linux-landlock-isolation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Record Linux environment and Landlock ABI
+        run: |
+          echo "OS: $(lsb_release -ds || cat /etc/os-release | head -n 1)"
+          echo "Kernel: $(uname -r)"
+          echo "Arch: $(uname -m)"
+          uv run python --version
+      - name: Run native Linux Landlock isolation tests
+        run: |
+          uv run pytest tests/security_phase11/test_stage11d_native_os_isolation.py -k "linux or profile" -v -rs
+          uv run pytest tests/unit/test_phase3_isolated_gateway.py -k "linux" -v -rs
+      - name: Upload Linux isolation logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-isolation-logs
+          path: .pytest_cache
+
+  macos-seatbelt-isolation:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Record macOS environment
+        run: |
+          sw_vers
+          uname -m
+          uv run python --version
+      - name: Run native macOS Seatbelt isolation tests
+        run: |
+          uv run pytest tests/security_phase11/test_stage11d_native_os_isolation.py -k "macos or profile" -v -rs
+          uv run pytest tests/unit/test_phase3_isolated_gateway.py -k "macos" -v -rs
+      - name: Upload macOS isolation logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-isolation-logs
+          path: .pytest_cache
+
+  windows-win32-isolation:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --extra dev
+      - name: Record Windows environment
+        shell: pwsh
+        run: |
+          [System.Environment]::OSVersion.VersionString
+          $env:PROCESSOR_ARCHITECTURE
+          uv run python --version
+      - name: Run Windows isolation and Phase 11 regression tests
+        run: |
+          uv run pytest tests/security_phase11/ tests/security_phase10/ tests/security/ -v -rs
