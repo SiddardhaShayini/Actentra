@@ -83,6 +83,7 @@ from actentra_core.identity import (
     PrincipalType,
     get_default_delegation_registry,
     make_local_caller_context,
+    normalize_tenant_id,
     resolve_authenticated_tenant_id,
 )
 from actentra_core.lifecycle import (
@@ -308,6 +309,27 @@ class AppServices:
             in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION),
         )
 
+    def _enforce_crossing_tenant(
+        self,
+        caller_context: CallerContext | None,
+        record_tenant_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Enforce that caller_context belongs to the crossing's tenant (fail closed)."""
+        if caller_context is None:
+            return None
+        try:
+            tenant_scope = self._resolve_tenant_scope(caller_context)
+        except IdentitySecurityError as exc:
+            return {"error": str(exc), "code": "forbidden"}
+        if tenant_scope is None:
+            return None
+        if tenant_scope != normalize_tenant_id(record_tenant_id):
+            return {
+                "error": "Crossing does not belong to caller tenant",
+                "code": "forbidden",
+            }
+        return None
+
     # --- 1. Health & Status ---
 
     def get_health(self, *, full_verify: bool = False) -> dict[str, Any]:
@@ -371,9 +393,16 @@ class AppServices:
 
     # --- 2. Crossing Submission & Lifecycle ---
 
-    def _evaluate_with_scoped_policies(self, envelope: ActionEnvelope) -> Decision:
+    def _evaluate_with_scoped_policies(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        record_rate_limit: bool = True,
+    ) -> Decision:
         """Evaluate base boundary policy and any active scoped policies (deny-overrides)."""
-        base_dec = self.boundary.engine.evaluate(envelope)
+        base_dec = self.boundary.engine.evaluate(
+            envelope, record_rate_limit=record_rate_limit
+        )
         active_rows = self.boundary.receipt_store.list_policy_versions(
             tenant_id=envelope.tenant_id,
             status="active",
@@ -407,7 +436,9 @@ class AppServices:
         scoped_dec = evaluate_scoped_policies(
             envelope,
             bindings,
+            record_rate_limit=record_rate_limit,
             engines=self._scoped_engines,
+            receipt_store=self.boundary.receipt_store,
         )
         if VERDICT_PRECEDENCE[scoped_dec.verdict] > VERDICT_PRECEDENCE[base_dec.verdict]:
             return scoped_dec
@@ -1990,7 +2021,9 @@ class AppServices:
 
         # Atomically claim approval before execution dispatch
         # to prevent concurrent duplicates (Finding 1)
-        claimed = self.boundary.receipt_store.claim_approval_for_execution(crossing_id)
+        claimed = self.boundary.receipt_store.claim_approval_for_execution(
+            crossing_id, tenant_id=tenant_scope
+        )
         if not claimed:
             return {
                 "error": (
@@ -2054,6 +2087,10 @@ class AppServices:
         dec_rec = self.boundary.receipt_store.get_decision_receipt(crossing_id)
         if dec_rec is None:
             return {"error": f"Crossing '{crossing_id}' not found", "code": "not_found"}
+
+        tenant_err = self._enforce_crossing_tenant(caller_context, dec_rec.tenant_id)
+        if tenant_err is not None:
+            return tenant_err
 
         pending_approval = None
         if dec_rec.verdict not in ("allow", "allow_with_constraints"):
@@ -2357,6 +2394,10 @@ class AppServices:
                 "code": "not_found",
             }
 
+        tenant_err = self._enforce_crossing_tenant(caller_context, dec_rec.tenant_id)
+        if tenant_err is not None:
+            return tenant_err
+
         existing_outcome = self.boundary.receipt_store.get_outcome_receipt(crossing_id)
         if existing_outcome is not None:
             return {
@@ -2364,9 +2405,14 @@ class AppServices:
                 "code": "conflict",
             }
 
+        clean_claim_id = str(claim_id).strip() if claim_id is not None else None
+        pending_approval_record = None
         if dec_rec.verdict not in ("allow", "allow_with_constraints"):
-            p = self.boundary.receipt_store.get_pending_approval(crossing_id)
-            if p is None or p.status != "approved":
+            p = self.boundary.receipt_store.get_pending_approval(
+                crossing_id,
+                tenant_id=normalize_tenant_id(dec_rec.tenant_id),
+            )
+            if p is None:
                 return {
                     "error": (
                         f"Cannot record execution outcome for non-allowed decision "
@@ -2374,6 +2420,46 @@ class AppServices:
                     ),
                     "code": "not_permitted",
                 }
+            if p.status == "approved":
+                if p.expires_at <= time.time():
+                    return {
+                        "error": f"Approval for crossing '{crossing_id}' has expired",
+                        "code": "not_permitted",
+                    }
+            elif p.status == "consumed":
+                if not clean_claim_id:
+                    return {
+                        "error": (
+                            f"Consumed approval for crossing '{crossing_id}' requires "
+                            "the bound execution claim_id"
+                        ),
+                        "code": "claim_required",
+                    }
+                bound_claim = self.boundary.receipt_store.get_execution_claim(clean_claim_id)
+                if (
+                    bound_claim is None
+                    or bound_claim.crossing_id != crossing_id
+                    or bound_claim.approval_or_warrant_id != crossing_id
+                    or bound_claim.status != "issued"
+                    or bound_claim.is_expired()
+                ):
+                    return {
+                        "error": (
+                            f"Cannot record execution outcome: approval for '{crossing_id}' "
+                            "already consumed without matching active claim"
+                        ),
+                        "code": "not_permitted",
+                    }
+            else:
+                return {
+                    "error": (
+                        f"Cannot record execution outcome for non-allowed decision "
+                        f"(crossing_id={crossing_id}, verdict={dec_rec.verdict}, "
+                        f"approval_status={p.status})"
+                    ),
+                    "code": "not_permitted",
+                }
+            pending_approval_record = p
 
         raw_env = self.boundary.receipt_store.get_envelope(crossing_id)
         if raw_env is None:
@@ -2399,7 +2485,7 @@ class AppServices:
                 crossing_id=crossing_id,
                 tenant_id=str(raw_env.get("tenant_id") or dec_rec.tenant_id or "default"),
             )
-            eval_dec = self.boundary.engine.evaluate(env, record_rate_limit=False)
+            eval_dec = self._evaluate_with_scoped_policies(env, record_rate_limit=False)
             dec_constraints = dict(eval_dec.constraints)
         except Exception as exc:
             return {
@@ -2429,7 +2515,6 @@ class AppServices:
             or dec_constraints.get("strict_postconditions")
         )
 
-        clean_claim_id = str(claim_id).strip() if claim_id is not None else None
         if not clean_claim_id and (
             caller_context is not None
             or require_claim
@@ -2559,6 +2644,20 @@ class AppServices:
                     "code": code,
                 }
 
+        # Consume unconsumed 'approved' pending_approval atomically if not already claimed
+        if (
+            pending_approval_record is not None
+            and pending_approval_record.status == "approved"
+            and not self.boundary.receipt_store.claim_approval_for_execution(
+                crossing_id,
+                tenant_id=normalize_tenant_id(dec_rec.tenant_id),
+            )
+        ):
+            return {
+                "error": f"Approval for crossing '{crossing_id}' could not be consumed",
+                "code": "not_permitted",
+            }
+
         # Validate and consume execution claim (Finding 5 & Phase 5)
         if clean_claim_id:
             try:
@@ -2566,6 +2665,7 @@ class AppServices:
                     clean_claim_id,
                     executor_principal_id=executor_principal,
                     crossing_id=crossing_id,
+                    session_id=str(raw_env.get("session_id", "")),
                     canonical_hash=raw_env["canonical_hash"],
                     result_digest=result_hash,
                     evidence_id=consumed_obs.observation_id if consumed_obs else None,
@@ -2623,6 +2723,7 @@ class AppServices:
                 reason=outcome_reason,
                 evidence_status=ev_status,
                 observation=consumed_obs,
+                tenant_id=str(raw_env.get("tenant_id") or dec_rec.tenant_id or "default"),
             )
         except Exception as exc:
             code = "conflict" if "already recorded" in str(exc).lower() else "record_failed"

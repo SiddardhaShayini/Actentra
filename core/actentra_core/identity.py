@@ -2472,6 +2472,16 @@ class MTLSPrincipalRegistry:
             return binding
 
 
+def _attenuate_delegated_agents(
+    base_agents: tuple[str, ...],
+    grant_agents: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Attenuate delegated allowed_agents so a wildcard grant cannot widen a restricted caller."""
+    if "*" in grant_agents:
+        return ("*",) if "*" in base_agents else tuple(base_agents)
+    return tuple(grant_agents)
+
+
 def resolve_http_caller_context(
     *,
     headers: dict[str, str],
@@ -2555,6 +2565,15 @@ def resolve_http_caller_context(
                 raise IdentitySecurityError(
                     f"mTLS tenant mismatch: certificate bound to '{cert_binding.tenant_id}' "
                     f"but token bound to '{ctx.tenant_id}'"
+                )
+            if (
+                cert_binding.org_id is not None
+                and ctx.org_id is not None
+                and cert_binding.org_id != ctx.org_id
+            ):
+                raise IdentitySecurityError(
+                    f"mTLS org mismatch: certificate bound to '{cert_binding.org_id}' "
+                    f"but token bound to '{ctx.org_id}'"
                 )
             bound_tenant = (
                 cert_binding.tenant_id
@@ -2758,7 +2777,9 @@ def resolve_http_caller_context(
                             effective_grant_scopes = tuple(
                                 dict.fromkeys(s for s in ctx.scopes if grant.has_scope(s))
                             )
-                            new_allowed = tuple(grant.allowed_agents)
+                            new_allowed = _attenuate_delegated_agents(
+                                ctx.allowed_agents, tuple(grant.allowed_agents)
+                            )
                             ctx = CallerContext(
                                 principal_type=PrincipalType.DELEGATED_AGENT,
                                 principal_id=ctx.principal_id,
@@ -2808,11 +2829,13 @@ def resolve_http_caller_context(
                                 expected_tenant_id=ctx.tenant_id,
                             )
 
-                        # Scope & agent attenuation: grant's allowed_agents bounds the delegated ctx
+                        # Scope & agent attenuation: intersect caller & grant allowed_agents
                         effective_grant_scopes = tuple(
                             dict.fromkeys(s for s in ctx.scopes if grant.has_scope(s))
                         )
-                        new_allowed = tuple(grant.allowed_agents)
+                        new_allowed = _attenuate_delegated_agents(
+                            ctx.allowed_agents, tuple(grant.allowed_agents)
+                        )
                         ctx = CallerContext(
                             principal_type=PrincipalType.DELEGATED_AGENT,
                             principal_id=ctx.principal_id,
@@ -2862,6 +2885,8 @@ def resolve_http_caller_context(
                         allowed_agents=cert_binding.allowed_agents,
                         claimed_identity=client_identity or None,
                         authenticated_principal_id=cert_binding.principal_id,
+                        tenant_id=cert_binding.tenant_id,
+                        org_id=cert_binding.org_id,
                     )
                 if enforce_strict_shared_token:
                     fixed_pid = "shared-gateway-operator"
@@ -2959,7 +2984,9 @@ def resolve_http_caller_context(
                             audience=header_audience,
                         )
 
-                    allowed_tuple = tuple(grant.allowed_agents) or (agent_name,)
+                    allowed_tuple = _attenuate_delegated_agents(
+                        allowed_tuple, tuple(grant.allowed_agents)
+                    )
                     dev_scopes = tuple(
                         dict.fromkeys(s for s in DEFAULT_AGENT_SCOPES if grant.has_scope(s))
                     )
@@ -3022,6 +3049,8 @@ def resolve_http_caller_context(
             allowed_agents=cert_binding.allowed_agents,
             claimed_identity=client_identity or None,
             authenticated_principal_id=cert_binding.principal_id,
+            tenant_id=cert_binding.tenant_id,
+            org_id=cert_binding.org_id,
         )
 
     # In loopback mode without expected_token: fail closed on privileged scopes unless

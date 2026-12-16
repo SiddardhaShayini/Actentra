@@ -215,8 +215,8 @@ def test_p10_regression_ask_approved_claim_breaks_record_external_outcome(tmp_pa
         claim_id=claim_res["claim_id"],
         caller_context=agent_ctx,
     )
-    # BUG REPRODUCTION: Legitimate external outcome recording fails with not_permitted!
-    assert outcome_res["code"] == "not_permitted"
+    # Stage 11B (P10-REG-01): Legitimate external outcome recording succeeds with bound claim!
+    assert outcome_res["status"] == "recorded"
 
 
 def test_p10_new_cross_tenant_claim_and_outcome_bypass(tmp_path: Path) -> None:
@@ -254,10 +254,9 @@ def test_p10_new_cross_tenant_claim_and_outcome_bypass(tmp_path: Path) -> None:
     )
     cid = sub["crossing_id"]
 
-    # Tenant B claims Tenant A's crossing!
+    # Stage 11A (NEW-03): Tenant B is blocked from claiming Tenant A's crossing!
     claim_b = svc.claim_crossing_for_execution(cid, caller_context=tenant_b_ctx)
-    # BUG REPRODUCTION: Tenant B succeeds in claiming Tenant A's crossing!
-    assert "claim_id" in claim_b
+    assert claim_b.get("code") == "forbidden"
 
 
 def test_p10_new_record_external_outcome_ignores_scoped_policy_constraints(
@@ -333,15 +332,14 @@ rules:
     )
     cid = sub["crossing_id"]
     claim = svc.claim_crossing_for_execution(cid, caller_context=admin_ctx)
-    # Record success WITHOUT any observation! Scoped policy required require_postcondition: true,
-    # but record_external_outcome only checks self.boundary.engine.evaluate(env) -> succeeds!
+    # Stage 11C (NEW-04): record_external_outcome enforces tenant-scoped require_postcondition!
     res = svc.record_external_outcome(
         cid,
         status="success",
         claim_id=claim["claim_id"],
         caller_context=admin_ctx,
     )
-    assert res["status"] == "recorded"
+    assert res["code"] == "unverified_postcondition"
 
 
 def test_p10_f10_reload_policy_preserves_budget_store(tmp_path: Path) -> None:

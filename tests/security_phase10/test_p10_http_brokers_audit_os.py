@@ -29,8 +29,9 @@ def test_p10_f20_http_host_intersection_and_new_secret_header_redirect_leak() ->
     with pytest.raises(ExecutorError):
         ex._check_host_allowed("evil.example", {"allowed_hosts": ["evil.example"]})
 
-    # NEW-05a: constraints={"allowed_hosts": []} is falsy and silently ignored!
-    ex._check_host_allowed("api.trusted.example", {"allowed_hosts": []})
+    # Stage 11C (NEW-05a): constraints={"allowed_hosts": []} denies all hosts!
+    with pytest.raises(ExecutorError):
+        ex._check_host_allowed("api.trusted.example", {"allowed_hosts": []})
 
     # F-20: Authorization/Cookie stripped on cross-origin redirect,
     # NEW-05b: custom X-Api-Key secret header is NOT stripped!
@@ -57,8 +58,8 @@ def test_p10_f20_http_host_intersection_and_new_secret_header_redirect_leak() ->
     low_hdrs = {k.lower(): v for k, v in new_req.header_items()}
     assert "authorization" not in low_hdrs
     assert "cookie" not in low_hdrs
-    # BUG REPRODUCTION: X-Api-Key survives cross-origin redirect!
-    assert low_hdrs.get("x-api-key") == "sk-custom-secret-123"
+    # Stage 11C (NEW-05b): X-Api-Key is also stripped on cross-origin redirect!
+    assert "x-api-key" not in low_hdrs
 
 
 def test_p10_f21_secrets_broker_dpapi_revocation_and_redaction(tmp_path: Path) -> None:
