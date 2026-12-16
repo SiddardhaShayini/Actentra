@@ -114,9 +114,8 @@ def test_p10_new_pure_mtls_drops_tenant_id_and_org_id() -> None:
         cert_registry=reg,
         require_client_cert=True,
     )
-    # BUG REPRODUCTION: cert_binding has tenant_id='tenant-isolated', but ctx.tenant_id == 'default'
-    assert ctx.tenant_id == "default"
-    assert ctx.org_id is None
+    assert ctx.tenant_id == "tenant-isolated"
+    assert ctx.org_id == "org-isolated"
 
 
 def test_p10_new_shared_token_with_mtls_drops_tenant_id() -> None:
@@ -142,8 +141,8 @@ def test_p10_new_shared_token_with_mtls_drops_tenant_id() -> None:
         cert_registry=reg,
         require_client_cert=True,
     )
-    assert ctx.tenant_id == "default"
-    assert ctx.org_id is None
+    assert ctx.tenant_id == "tenant-isolated"
+    assert ctx.org_id == "org-isolated"
 
 
 def test_p10_f02_and_new_delegation_allowed_agents_widening() -> None:
@@ -181,9 +180,8 @@ def test_p10_f02_and_new_delegation_allowed_agents_widening() -> None:
         token_principals=principals,
         delegation_registry=reg,
     )
-    # BUG REPRODUCTION: ctx.allowed_agents was ("agent-a",), but grant widened it to ("*",)!
-    assert ctx.allowed_agents == ("*",)
-    assert ctx.is_agent_allowed("forbidden-admin-agent") is True
+    assert ctx.allowed_agents == ("agent-a",)
+    assert ctx.is_agent_allowed("forbidden-admin-agent") is False
 
 
 def test_p10_f03_delegation_grant_tampering_and_cross_tenant() -> None:

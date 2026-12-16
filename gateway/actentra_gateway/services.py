@@ -83,6 +83,7 @@ from actentra_core.identity import (
     PrincipalType,
     get_default_delegation_registry,
     make_local_caller_context,
+    normalize_tenant_id,
     resolve_authenticated_tenant_id,
 )
 from actentra_core.lifecycle import (
@@ -307,6 +308,27 @@ class AppServices:
             require_explicit=self.security_profile
             in (SecurityProfile.CONTROLLED_PILOT, SecurityProfile.EXTERNAL_PRODUCTION),
         )
+
+    def _enforce_crossing_tenant(
+        self,
+        caller_context: CallerContext | None,
+        record_tenant_id: str | None,
+    ) -> dict[str, Any] | None:
+        """Enforce that caller_context belongs to the crossing's tenant (fail closed)."""
+        if caller_context is None:
+            return None
+        try:
+            tenant_scope = self._resolve_tenant_scope(caller_context)
+        except IdentitySecurityError as exc:
+            return {"error": str(exc), "code": "forbidden"}
+        if tenant_scope is None:
+            return None
+        if tenant_scope != normalize_tenant_id(record_tenant_id):
+            return {
+                "error": "Crossing does not belong to caller tenant",
+                "code": "forbidden",
+            }
+        return None
 
     # --- 1. Health & Status ---
 
@@ -1990,7 +2012,9 @@ class AppServices:
 
         # Atomically claim approval before execution dispatch
         # to prevent concurrent duplicates (Finding 1)
-        claimed = self.boundary.receipt_store.claim_approval_for_execution(crossing_id)
+        claimed = self.boundary.receipt_store.claim_approval_for_execution(
+            crossing_id, tenant_id=tenant_scope
+        )
         if not claimed:
             return {
                 "error": (
@@ -2054,6 +2078,10 @@ class AppServices:
         dec_rec = self.boundary.receipt_store.get_decision_receipt(crossing_id)
         if dec_rec is None:
             return {"error": f"Crossing '{crossing_id}' not found", "code": "not_found"}
+
+        tenant_err = self._enforce_crossing_tenant(caller_context, dec_rec.tenant_id)
+        if tenant_err is not None:
+            return tenant_err
 
         pending_approval = None
         if dec_rec.verdict not in ("allow", "allow_with_constraints"):
@@ -2356,6 +2384,10 @@ class AppServices:
                 "error": f"Decision receipt not found for crossing '{crossing_id}'",
                 "code": "not_found",
             }
+
+        tenant_err = self._enforce_crossing_tenant(caller_context, dec_rec.tenant_id)
+        if tenant_err is not None:
+            return tenant_err
 
         existing_outcome = self.boundary.receipt_store.get_outcome_receipt(crossing_id)
         if existing_outcome is not None:

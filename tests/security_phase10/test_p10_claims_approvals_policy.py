@@ -254,10 +254,9 @@ def test_p10_new_cross_tenant_claim_and_outcome_bypass(tmp_path: Path) -> None:
     )
     cid = sub["crossing_id"]
 
-    # Tenant B claims Tenant A's crossing!
+    # Stage 11A (NEW-03): Tenant B is blocked from claiming Tenant A's crossing!
     claim_b = svc.claim_crossing_for_execution(cid, caller_context=tenant_b_ctx)
-    # BUG REPRODUCTION: Tenant B succeeds in claiming Tenant A's crossing!
-    assert "claim_id" in claim_b
+    assert claim_b.get("code") == "forbidden"
 
 
 def test_p10_new_record_external_outcome_ignores_scoped_policy_constraints(
