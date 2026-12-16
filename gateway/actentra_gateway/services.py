@@ -393,9 +393,16 @@ class AppServices:
 
     # --- 2. Crossing Submission & Lifecycle ---
 
-    def _evaluate_with_scoped_policies(self, envelope: ActionEnvelope) -> Decision:
+    def _evaluate_with_scoped_policies(
+        self,
+        envelope: ActionEnvelope,
+        *,
+        record_rate_limit: bool = True,
+    ) -> Decision:
         """Evaluate base boundary policy and any active scoped policies (deny-overrides)."""
-        base_dec = self.boundary.engine.evaluate(envelope)
+        base_dec = self.boundary.engine.evaluate(
+            envelope, record_rate_limit=record_rate_limit
+        )
         active_rows = self.boundary.receipt_store.list_policy_versions(
             tenant_id=envelope.tenant_id,
             status="active",
@@ -429,7 +436,9 @@ class AppServices:
         scoped_dec = evaluate_scoped_policies(
             envelope,
             bindings,
+            record_rate_limit=record_rate_limit,
             engines=self._scoped_engines,
+            receipt_store=self.boundary.receipt_store,
         )
         if VERDICT_PRECEDENCE[scoped_dec.verdict] > VERDICT_PRECEDENCE[base_dec.verdict]:
             return scoped_dec
@@ -2476,7 +2485,7 @@ class AppServices:
                 crossing_id=crossing_id,
                 tenant_id=str(raw_env.get("tenant_id") or dec_rec.tenant_id or "default"),
             )
-            eval_dec = self.boundary.engine.evaluate(env, record_rate_limit=False)
+            eval_dec = self._evaluate_with_scoped_policies(env, record_rate_limit=False)
             dec_constraints = dict(eval_dec.constraints)
         except Exception as exc:
             return {
@@ -2636,15 +2645,18 @@ class AppServices:
                 }
 
         # Consume unconsumed 'approved' pending_approval atomically if not already claimed
-        if pending_approval_record is not None and pending_approval_record.status == "approved":
-            if not self.boundary.receipt_store.claim_approval_for_execution(
+        if (
+            pending_approval_record is not None
+            and pending_approval_record.status == "approved"
+            and not self.boundary.receipt_store.claim_approval_for_execution(
                 crossing_id,
                 tenant_id=normalize_tenant_id(dec_rec.tenant_id),
-            ):
-                return {
-                    "error": f"Approval for crossing '{crossing_id}' could not be consumed",
-                    "code": "not_permitted",
-                }
+            )
+        ):
+            return {
+                "error": f"Approval for crossing '{crossing_id}' could not be consumed",
+                "code": "not_permitted",
+            }
 
         # Validate and consume execution claim (Finding 5 & Phase 5)
         if clean_claim_id:

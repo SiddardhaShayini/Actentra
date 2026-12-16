@@ -372,6 +372,20 @@ class PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(conn_factory, req, context=self._ssl_context)
 
 
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-secret-key",
+        "x-access-token",
+    }
+)
+
+
 class SSRFSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Intercept and validate all HTTP redirects against SSRF and host policy (Finding 2)."""
 
@@ -380,11 +394,13 @@ class SSRFSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         validator: Callable[[str], Any],
         max_redirects: int = 5,
         resolver: PinningDNSResolver | None = None,
+        secret_header_names: frozenset[str] | set[str] | None = None,
     ) -> None:
         super().__init__()
         self._validator = validator
         self._max_redirects = max_redirects
         self._resolver = resolver
+        self._secret_header_names = frozenset(h.lower() for h in (secret_header_names or ()))
         self._count = 0
 
     def redirect_request(
@@ -423,11 +439,12 @@ class SSRFSafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 new_p.port or (443 if new_p.scheme.lower() == "https" else 80),
             )
             if old_origin != new_origin:
+                strip_headers = _SENSITIVE_REDIRECT_HEADERS | self._secret_header_names
                 for hdr_key in list(new_req.headers.keys()):
-                    if hdr_key.lower() in ("authorization", "proxy-authorization", "cookie"):
+                    if hdr_key.lower() in strip_headers:
                         new_req.remove_header(hdr_key)
                 for hdr_key in list(new_req.unredirected_hdrs.keys()):
-                    if hdr_key.lower() in ("authorization", "proxy-authorization", "cookie"):
+                    if hdr_key.lower() in strip_headers:
                         del new_req.unredirected_hdrs[hdr_key]
         return new_req
 
@@ -445,7 +462,9 @@ class ScopedHTTPExecutor:
         secrets_broker: SecretsBroker | None = None,
     ) -> None:
         self._allowed_hosts = (
-            tuple(h.lower().strip() for h in allowed_hosts) if allowed_hosts else None
+            tuple(h.lower().strip() for h in allowed_hosts)
+            if allowed_hosts is not None
+            else None
         )
         self._allow_private_ips = allow_private_ips
         self._default_timeout = default_timeout_seconds
@@ -472,12 +491,13 @@ class ScopedHTTPExecutor:
                 f"Host {hostname!r} is not in the allowed hosts list: "
                 f"{list(self._allowed_hosts)}"
             )
-        constraint_rules = constraints.get("allowed_hosts")
-        if constraint_rules and not self._host_matches_rules(normalized_host, constraint_rules):
-            raise ExecutorError(
-                f"Host {hostname!r} is not in the allowed hosts list: "
-                f"{list(constraint_rules)}"
-            )
+        if "allowed_hosts" in constraints and constraints["allowed_hosts"] is not None:
+            constraint_rules = constraints["allowed_hosts"]
+            if not self._host_matches_rules(normalized_host, constraint_rules):
+                raise ExecutorError(
+                    f"Host {hostname!r} is not in the allowed hosts list: "
+                    f"{list(constraint_rules)}"
+                )
 
     def _verify_destination_ip(
         self,
@@ -570,8 +590,11 @@ class ScopedHTTPExecutor:
                 headers[str(h_name)] = str(h_val)
 
         # Resolve secret references in any header: "secret:NAME" or "Bearer secret:NAME"
+        secret_header_names: set[str] = set()
         for h_name, h_val in list(headers.items()):
             if "secret:" in h_val:
+                if _SECRET_REF_PATTERN.search(h_val):
+                    secret_header_names.add(h_name.lower())
 
                 def _replace_secret(match: re.Match[str], header_key: str = h_name) -> str:
                     sec_name = match.group(1)
@@ -615,6 +638,7 @@ class ScopedHTTPExecutor:
             validator=redirect_validator,
             max_redirects=max_redirects,
             resolver=resolver,
+            secret_header_names=secret_header_names,
         )
         pinned_http_handler = PinnedHTTPHandler(resolver)
         pinned_https_handler = PinnedHTTPSHandler(resolver)

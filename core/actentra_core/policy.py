@@ -626,6 +626,7 @@ def evaluate_scoped_policies(
     *,
     record_rate_limit: bool = True,
     engines: dict[str, PolicyEngine] | None = None,
+    receipt_store: Any = None,
 ) -> Decision:
     """Deterministically compose scoped policies with mandatory deny-overrides.
 
@@ -652,13 +653,20 @@ def evaluate_scoped_policies(
     strongest_scope: str = ""
     for binding in ordered:
         if engines is not None:
-            cache_key = f"{binding.scope_level}:{binding.scope_target}:{binding.pack.policy_hash}"
+            cache_key = (
+                f"{envelope.tenant_id}:{binding.scope_level}:"
+                f"{binding.scope_target}:{binding.pack.policy_hash}"
+            )
             engine = engines.get(cache_key)
             if engine is None:
                 engine = PolicyEngine(binding.pack)
+                if receipt_store is not None:
+                    engine.budget_tracker.set_receipt_store(receipt_store)
                 engines[cache_key] = engine
         else:
             engine = PolicyEngine(binding.pack)
+            if receipt_store is not None:
+                engine.budget_tracker.set_receipt_store(receipt_store)
         dec = engine.evaluate(envelope, record_rate_limit=record_rate_limit)
         if (
             strongest is None

@@ -332,15 +332,14 @@ rules:
     )
     cid = sub["crossing_id"]
     claim = svc.claim_crossing_for_execution(cid, caller_context=admin_ctx)
-    # Record success WITHOUT any observation! Scoped policy required require_postcondition: true,
-    # but record_external_outcome only checks self.boundary.engine.evaluate(env) -> succeeds!
+    # Stage 11C (NEW-04): record_external_outcome enforces tenant-scoped require_postcondition!
     res = svc.record_external_outcome(
         cid,
         status="success",
         claim_id=claim["claim_id"],
         caller_context=admin_ctx,
     )
-    assert res["status"] == "recorded"
+    assert res["code"] == "unverified_postcondition"
 
 
 def test_p10_f10_reload_policy_preserves_budget_store(tmp_path: Path) -> None:
