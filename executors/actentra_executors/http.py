@@ -545,16 +545,20 @@ class ScopedHTTPExecutor:
             raise ExecutorError(f"Unsupported tool for ScopedHTTPExecutor: {tool!r}")
 
         constraints = dict(decision.constraints)
+        params = envelope.action.params
+        method = str(params.get("method", "GET")).upper().strip()
+        if method not in _ALL_METHODS:
+            raise ExecutorError(f"Unsupported HTTP method: {method!r}")
+        if method in ("POST", "PUT", "PATCH", "DELETE") and envelope.action.verb == "read":
+            raise ExecutorError(
+                f"Operation identity mismatch: HTTP {method} cannot run under verb 'read'"
+            )
+
         allow_private = bool(constraints.get("allow_private_ips", self._allow_private_ips))
         resolver = PinningDNSResolver(allow_private_ips=allow_private)
         canon_url = self._validate_url_target(
             envelope.action.resource, constraints, allow_private, resolver=resolver
         )
-
-        params = envelope.action.params
-        method = str(params.get("method", "GET")).upper().strip()
-        if method not in _ALL_METHODS:
-            raise ExecutorError(f"Unsupported HTTP method: {method!r}")
 
         allowed_methods = constraints.get("allowed_methods")
         if isinstance(allowed_methods, list) and allowed_methods:

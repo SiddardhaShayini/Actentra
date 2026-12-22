@@ -85,10 +85,19 @@ def test_canonical_json_key_order_independent(pairs: list[tuple[str, object]]) -
 @settings(max_examples=30, deadline=None)
 @given(
     segs=st.lists(_SAFE_SEGMENT, min_size=1, max_size=4),
-    verb=st.sampled_from(["read", "write", "delete"]),
-    tool=st.sampled_from(["fs.read", "fs.write", "fs.delete", "http.post"]),
+    tool_verb=st.sampled_from(
+        [
+            ("fs.read", "read"),
+            ("fs.write", "write"),
+            ("fs.delete", "delete"),
+            ("http.post", "write"),
+        ]
+    ),
 )
-def test_policy_evaluation_is_deterministic(segs: list[str], verb: str, tool: str) -> None:
+def test_policy_evaluation_is_deterministic(
+    segs: list[str], tool_verb: tuple[str, str]
+) -> None:
+    tool, verb = tool_verb
     policy_text = (REPO_ROOT / "policies" / "examples" / "starter.yaml").read_text(
         encoding="utf-8"
     )
