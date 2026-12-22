@@ -57,12 +57,15 @@ from actentra_core.coordination import (
     utc_iso,
 )
 from actentra_core.envelope import (
+    CANONICAL_TOOL_VERBS,
     ActionEnvelope,
     EnvelopeError,
     ProvenanceItem,
     build_envelope,
     compute_action_hash,
     compute_approval_context_hash,
+    normalize_allowed_verbs,
+    validate_operation_identity,
 )
 from actentra_core.evidence import (
     EvidenceTier,
@@ -124,33 +127,67 @@ class ExecutorRegistry:
 
     def __init__(self) -> None:
         self._executors: dict[str, ToolExecutorCallable] = {}
+        self._executor_verbs: dict[str, frozenset[str]] = {}
         self._workspace_root: str | None = None
 
     @property
     def workspace_root(self) -> str | None:
         return self._workspace_root
 
-    def register(self, tool_name: str, fn: ToolExecutorCallable) -> None:
+    def register(
+        self,
+        tool_name: str,
+        fn: ToolExecutorCallable,
+        *,
+        allowed_verbs: (
+            str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None
+        ) = None,
+    ) -> None:
         """Register a callable executor for a specific tool name or prefix."""
-        self._executors[tool_name.strip().lower()] = fn
+        clean = tool_name.strip().lower()
+        if allowed_verbs is not None:
+            verb_set: frozenset[str] | None = normalize_allowed_verbs(allowed_verbs)
+        elif clean in CANONICAL_TOOL_VERBS:
+            verb_set = CANONICAL_TOOL_VERBS[clean]
+        else:
+            verb_set = None
+        self._executors[clean] = fn
+        if verb_set is not None:
+            self._executor_verbs[clean] = verb_set
+        else:
+            self._executor_verbs.pop(clean, None)
 
     def register_fs(self, workspace_root: str | Path) -> None:
         """Register Scoped Filesystem executor for fs.* tools."""
         executor = LocalFSExecutor(workspace_root)
         self._workspace_root = executor.workspace_root
-        for t in ("fs.list", "fs.read", "fs.write", "fs.delete"):
-            self.register(t, executor.execute)
+        fs_verbs = {
+            "fs.list": ("read",),
+            "fs.read": ("read",),
+            "fs.write": ("write",),
+            "fs.delete": ("delete",),
+        }
+        for t, verbs in fs_verbs.items():
+            self.register(t, executor.execute, allowed_verbs=verbs)
 
     def register_sqlite(self, db_path: str | Path) -> None:
         """Register Scoped SQLite executor for sql.execute."""
         executor = ScopedSQLiteExecutor(db_path)
-        self.register("sql.execute", executor.execute)
+        self.register("sql.execute", executor.execute, allowed_verbs=("read", "write", "delete"))
 
     def register_http(self, allowed_hosts: list[str] | None = None) -> None:
         """Register Scoped HTTP executor for http.* tools."""
         executor = ScopedHTTPExecutor(allowed_hosts=allowed_hosts)
-        for t in ("http.get", "http.post", "http.request"):
-            self.register(t, executor.execute)
+        http_verbs = {
+            "http.get": ("read", "network"),
+            "http.post": ("write", "network"),
+            "http.request": ("read", "write", "delete", "network"),
+        }
+        for t, verbs in http_verbs.items():
+            self.register(t, executor.execute, allowed_verbs=verbs)
+
+    def get_allowed_verbs(self, tool_name: str) -> frozenset[str] | None:
+        return self._executor_verbs.get(tool_name.strip().lower())
 
     def has_executor(self, tool_name: str) -> bool:
         return tool_name.strip().lower() in self._executors
@@ -721,6 +758,19 @@ class AppServices:
                     "crossing_id": envelope.crossing_id,
                     "risk_tags": [],
                 }
+
+        # Enforce registered operation identity before lifecycle/policy evaluation
+        reg_verbs = self.registry.get_allowed_verbs(envelope.action.tool)
+        if reg_verbs is not None:
+            try:
+                validate_operation_identity(
+                    envelope.action.tool,
+                    envelope.action.verb,
+                    registered_verbs=reg_verbs,
+                    params=envelope.action.params,
+                )
+            except EnvelopeError as exc:
+                return {"error": str(exc), "code": "invalid_operation_identity"}
 
         # Phase 7: Initialize action lifecycle state machine (CREATED)
         self.boundary.receipt_store.create_action_lifecycle(

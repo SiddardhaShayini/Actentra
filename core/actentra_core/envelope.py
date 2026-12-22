@@ -40,6 +40,116 @@ class EnvelopeError(ValueError):
     """Raised when an Action Envelope cannot be constructed or validated."""
 
 
+CANONICAL_TOOL_VERBS: dict[str, frozenset[str]] = {
+    "fs.list": frozenset({"read"}),
+    "fs.read": frozenset({"read"}),
+    "fs.write": frozenset({"write"}),
+    "fs.delete": frozenset({"delete"}),
+    "read_file": frozenset({"read"}),
+    "list_dir": frozenset({"read"}),
+    "list_directory": frozenset({"read"}),
+    "write_file": frozenset({"write"}),
+    "edit_file": frozenset({"write"}),
+    "delete_file": frozenset({"delete"}),
+    "remove_file": frozenset({"delete"}),
+    "http.get": frozenset({"read", "network"}),
+    "http.head": frozenset({"read", "network"}),
+    "http.options": frozenset({"read", "network"}),
+    "http.post": frozenset({"write", "network"}),
+    "http.put": frozenset({"write", "network"}),
+    "http.patch": frozenset({"write", "network"}),
+    "http.delete": frozenset({"delete", "network"}),
+    "exec.run": frozenset({"exec"}),
+    "shell.exec": frozenset({"exec"}),
+    "shell.execute": frozenset({"exec"}),
+    "command.run": frozenset({"exec"}),
+    "run_command": frozenset({"exec"}),
+    "execute_command": frozenset({"exec"}),
+    "policy.activate": frozenset({"admin"}),
+    "policy.rollback": frozenset({"admin"}),
+    "tenant.create": frozenset({"admin"}),
+}
+
+_HTTP_METHOD_VERBS: dict[str, frozenset[str]] = {
+    "GET": frozenset({"read", "network"}),
+    "HEAD": frozenset({"read", "network"}),
+    "OPTIONS": frozenset({"read", "network"}),
+    "POST": frozenset({"write", "network"}),
+    "PUT": frozenset({"write", "network"}),
+    "PATCH": frozenset({"write", "network"}),
+    "DELETE": frozenset({"delete", "network"}),
+}
+
+
+def normalize_allowed_verbs(
+    allowed_verbs: str | list[str] | tuple[str, ...] | set[str] | frozenset[str],
+) -> frozenset[str]:
+    """Normalize and validate registered operation verbs fail-closed."""
+    raw_items = [allowed_verbs] if isinstance(allowed_verbs, str) else list(allowed_verbs)
+    out: set[str] = set()
+    for item in raw_items:
+        clean = canonicalize_unicode(str(item)).strip().lower()
+        if clean not in _VALID_VERBS:
+            raise EnvelopeError(
+                f"Invalid registered verb {clean!r}; expected one of {sorted(_VALID_VERBS)}"
+            )
+        out.add(clean)
+    if not out:
+        raise EnvelopeError("Registered tool must specify at least one valid allowed verb")
+    return frozenset(out)
+
+
+def validate_operation_identity(
+    tool: str,
+    verb: str,
+    *,
+    registered_verbs: frozenset[str] | None = None,
+    params: dict[str, Any] | None = None,
+) -> str:
+    """Enforce canonical operation identity between tool, verb, and registration metadata."""
+    clean_tool = canonicalize_unicode(tool).strip().lower()
+    clean_verb = canonicalize_unicode(verb).strip().lower()
+    if not clean_tool:
+        raise EnvelopeError("tool must be non-empty")
+    if clean_verb not in _VALID_VERBS:
+        raise EnvelopeError(f"Invalid verb {clean_verb!r}; expected one of {sorted(_VALID_VERBS)}")
+
+    if registered_verbs is not None:
+        if not registered_verbs:
+            raise EnvelopeError(f"Registered tool {clean_tool!r} has no allowed verbs")
+        if clean_verb not in registered_verbs:
+            raise EnvelopeError(
+                f"Operation identity mismatch: tool {clean_tool!r} requires verb in "
+                f"{sorted(registered_verbs)}, got {clean_verb!r}"
+            )
+
+    canonical_verbs = CANONICAL_TOOL_VERBS.get(clean_tool)
+    if canonical_verbs is not None and clean_verb not in canonical_verbs:
+        raise EnvelopeError(
+            f"Operation identity mismatch: canonical tool {clean_tool!r} requires verb in "
+            f"{sorted(canonical_verbs)}, got {clean_verb!r}"
+        )
+
+    if (
+        clean_tool == "http.request" or clean_tool.startswith(("http.", "net.http", "webhook."))
+    ) and isinstance(params, dict):
+        raw_method = params.get("method")
+        if isinstance(raw_method, str) and raw_method.strip():
+            method_up = raw_method.strip().upper()
+            expected = (
+                frozenset({"write", "network"})
+                if clean_tool.startswith("webhook.") and method_up in ("GET", "HEAD", "OPTIONS")
+                else _HTTP_METHOD_VERBS.get(method_up)
+            )
+            if expected is not None and clean_verb not in expected:
+                raise EnvelopeError(
+                    f"Operation identity mismatch: HTTP {method_up} on {clean_tool!r} "
+                    f"requires verb in {sorted(expected)}, got {clean_verb!r}"
+                )
+
+    return clean_verb
+
+
 def generate_crossing_id() -> str:
     """Generate a 26-character Crockford Base32 ULID without external deps."""
     ts_ms = int(time.time() * 1000) & ((1 << 48) - 1)
@@ -357,6 +467,7 @@ def build_envelope(
         raise EnvelopeError("agent_id must be non-empty")
     if not isinstance(clean_params, dict):
         raise EnvelopeError("params must be a JSON object")
+    validate_operation_identity(clean_tool, clean_verb, params=clean_params)
 
     intent_obj: IntentInfo | None = None
     if user_goal is not None:

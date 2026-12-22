@@ -312,6 +312,15 @@ class ScopedSQLiteExecutor:
         verb = _infer_verb(sql)
         if effective_ro and verb != "read":
             raise ExecutorError("Constraint violation: read_only mode permits SELECT queries only")
+        if verb != "read" and envelope.action.verb == "read":
+            raise ExecutorError(
+                f"Operation identity mismatch: SQL {verb!r} statement cannot run under verb 'read'"
+            )
+        if verb in ("read", "write", "delete") and envelope.action.verb != verb:
+            raise ExecutorError(
+                f"Operation identity mismatch: SQL {verb!r} statement requires verb {verb!r}, "
+                f"got {envelope.action.verb!r}"
+            )
 
         max_rows = int(constraints.get("max_rows", self._default_max_rows))
         if max_rows < 1:

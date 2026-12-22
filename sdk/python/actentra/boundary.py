@@ -45,12 +45,15 @@ from actentra_core.diagnostics import (
     classify_postcondition_failure,
 )
 from actentra_core.envelope import (
+    CANONICAL_TOOL_VERBS,
     ActionEnvelope,
     EnvelopeError,
     ProvenanceItem,
     build_envelope,
     compute_action_hash,
     compute_approval_context_hash,
+    normalize_allowed_verbs,
+    validate_operation_identity,
 )
 from actentra_core.evidence import EvidenceTier, build_evidence_record
 from actentra_core.identity import CallerContext, IdentitySecurityError
@@ -381,6 +384,7 @@ class Boundary:
         self._engine.budget_tracker.set_receipt_store(self._store)
         self._verifier = verifier
         self._executors: dict[str, Callable[[ActionEnvelope, Decision], Any]] = {}
+        self._executor_verbs: dict[str, frozenset[str]] = {}
         self._lock = threading.Lock()
         self._approvals: dict[tuple[str, str], ApprovalGrant] = {}
         self._session_taints: dict[str, str] = {}
@@ -479,13 +483,27 @@ class Boundary:
         self,
         tool_name: str,
         fn: Callable[[ActionEnvelope, Decision], Any],
+        *,
+        allowed_verbs: (
+            str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None
+        ) = None,
     ) -> None:
         """Register an executor callable for a tool name used by ``Boundary.run()``."""
         clean = tool_name.strip().lower()
         if not clean:
             raise ValueError("tool_name must be non-empty")
+        if allowed_verbs is not None:
+            verb_set: frozenset[str] | None = normalize_allowed_verbs(allowed_verbs)
+        elif clean in CANONICAL_TOOL_VERBS:
+            verb_set = CANONICAL_TOOL_VERBS[clean]
+        else:
+            verb_set = None
         with self._lock:
             self._executors[clean] = fn
+            if verb_set is not None:
+                self._executor_verbs[clean] = verb_set
+            else:
+                self._executor_verbs.pop(clean, None)
 
     def register_fs(
         self,
@@ -498,8 +516,14 @@ class Boundary:
         from actentra_executors.verifiers import WorkspaceFileVerifier
 
         executor = LocalFSExecutor(workspace_root)
-        for tool_name in ("fs.list", "fs.read", "fs.write", "fs.delete"):
-            self.register_executor(tool_name, executor.execute)
+        fs_verbs = {
+            "fs.list": ("read",),
+            "fs.read": ("read",),
+            "fs.write": ("write",),
+            "fs.delete": ("delete",),
+        }
+        for tool_name, verbs in fs_verbs.items():
+            self.register_executor(tool_name, executor.execute, allowed_verbs=verbs)
         if configure_verifier and self._verifier is None:
             self._verifier = WorkspaceFileVerifier(workspace_root)
         return executor
@@ -509,7 +533,9 @@ class Boundary:
         from actentra_executors.sqlite import ScopedSQLiteExecutor
 
         executor = ScopedSQLiteExecutor(db_path)
-        self.register_executor("sql.execute", executor.execute)
+        self.register_executor(
+            "sql.execute", executor.execute, allowed_verbs=("read", "write", "delete")
+        )
         return executor
 
     def register_http(self, allowed_hosts: list[str] | None = None) -> Any:
@@ -517,8 +543,13 @@ class Boundary:
         from actentra_executors.http import ScopedHTTPExecutor
 
         executor = ScopedHTTPExecutor(allowed_hosts=allowed_hosts)
-        for tool_name in ("http.get", "http.post", "http.request"):
-            self.register_executor(tool_name, executor.execute)
+        http_verbs = {
+            "http.get": ("read", "network"),
+            "http.post": ("write", "network"),
+            "http.request": ("read", "write", "delete", "network"),
+        }
+        for tool_name, verbs in http_verbs.items():
+            self.register_executor(tool_name, executor.execute, allowed_verbs=verbs)
         return executor
 
     @property
@@ -1061,6 +1092,15 @@ class Boundary:
         auto_default_postcondition: bool = False,
     ) -> tuple[Any, str]:
         """Internal execution helper returning ``(result, crossing_id)``."""
+        norm_tool = tool.strip().lower()
+        with self._lock:
+            reg_verbs = self._executor_verbs.get(norm_tool)
+        validate_operation_identity(
+            tool,
+            verb,
+            registered_verbs=reg_verbs,
+            params=params,
+        )
         ctx = caller_context or self._caller_context
         if self._security_profile in (
             SecurityProfile.CONTROLLED_PILOT,

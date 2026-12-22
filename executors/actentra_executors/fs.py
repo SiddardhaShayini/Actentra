@@ -545,6 +545,18 @@ class LocalFSExecutor:
     def execute(self, envelope: ActionEnvelope, decision: Decision) -> Any:
         """Dispatch an authorized filesystem ActionEnvelope."""
         tool = envelope.action.tool
+        expected_verbs = {
+            "fs.list": "read",
+            "fs.read": "read",
+            "fs.write": "write",
+            "fs.delete": "delete",
+        }
+        expected_verb = expected_verbs.get(tool)
+        if expected_verb is not None and envelope.action.verb != expected_verb:
+            raise ExecutorError(
+                f"Operation identity mismatch: {tool!r} requires verb {expected_verb!r}, "
+                f"got {envelope.action.verb!r}"
+            )
         target = self._resolve_target(envelope)
         params = envelope.action.params
 
