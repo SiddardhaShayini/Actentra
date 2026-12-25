@@ -701,6 +701,19 @@ class AppServices:
                 "risk_tags": [],
             }
 
+        # Enforce registered operation identity before idempotency/lifecycle/policy evaluation
+        reg_verbs = self.registry.get_allowed_verbs(envelope.action.tool)
+        if reg_verbs is not None:
+            try:
+                validate_operation_identity(
+                    envelope.action.tool,
+                    envelope.action.verb,
+                    registered_verbs=reg_verbs,
+                    params=envelope.action.params,
+                )
+            except EnvelopeError as exc:
+                return {"error": str(exc), "code": "invalid_operation_identity"}
+
         # Phase 7 (Invariant I16): Durable Idempotency Check & Registration
         effective_principal = caller_principal or envelope.agent.id
         if envelope.action.idempotency_key:
@@ -715,6 +728,20 @@ class AppServices:
                 )
                 if cached_idemp is not None:
                     if cached_idemp.status == "completed":
+                        reval_dec = self._evaluate_with_scoped_policies(
+                            envelope, record_rate_limit=False
+                        )
+                        if not reval_dec.verdict.permits_execution:
+                            return {
+                                "verdict": reval_dec.verdict.value,
+                                "rule_id": reval_dec.rule_id,
+                                "reason": reval_dec.reason,
+                                "crossing_id": envelope.crossing_id,
+                                "canonical_hash": envelope.canonical_hash,
+                                "executed": False,
+                                "allowed": False,
+                                "cached": False,
+                            }
                         return {
                             "verdict": Verdict.ALLOW.value,
                             "rule_id": "idempotency:cached-completed",
@@ -758,19 +785,6 @@ class AppServices:
                     "crossing_id": envelope.crossing_id,
                     "risk_tags": [],
                 }
-
-        # Enforce registered operation identity before lifecycle/policy evaluation
-        reg_verbs = self.registry.get_allowed_verbs(envelope.action.tool)
-        if reg_verbs is not None:
-            try:
-                validate_operation_identity(
-                    envelope.action.tool,
-                    envelope.action.verb,
-                    registered_verbs=reg_verbs,
-                    params=envelope.action.params,
-                )
-            except EnvelopeError as exc:
-                return {"error": str(exc), "code": "invalid_operation_identity"}
 
         # Phase 7: Initialize action lifecycle state machine (CREATED)
         self.boundary.receipt_store.create_action_lifecycle(

@@ -1248,6 +1248,9 @@ class Boundary:
             )
             if cached_idemp is not None:
                 if cached_idemp.status == "completed":
+                    reval_decision = self._engine.evaluate(envelope, record_rate_limit=False)
+                    if not reval_decision.verdict.permits_execution:
+                        raise ActionBlockedError(reval_decision, envelope.crossing_id)
                     if cached_idemp.response and "result" in cached_idemp.response:
                         return cached_idemp.response["result"], cached_idemp.crossing_id
                     return None, cached_idemp.crossing_id
