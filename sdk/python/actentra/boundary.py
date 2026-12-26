@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import logging
 import os
 import threading
 import time
@@ -888,15 +889,27 @@ class Boundary:
         with self._lock:
             if clean in ("trusted", "clean", ""):
                 ctx = caller_context or self._caller_context
-                if ctx is not None and not (
-                    ctx.is_trusted_operator
-                    or ctx.has_scope("taint:clear")
-                    or ctx.has_scope("operator:*")
+                has_clear_scope = ctx is not None and (
+                    ctx.has_scope("taint:clear") or ctx.has_scope("operator:*")
+                )
+                if ctx is None or not (
+                    ctx.authenticated and ctx.is_trusted_operator and has_clear_scope
                 ):
-                    from actentra_core.identity import IdentitySecurityError
-
+                    principal_desc = (
+                        getattr(ctx, "authenticated_identity", None)
+                        or getattr(ctx, "principal_id", None)
+                        or "missing"
+                    )
+                    logging.getLogger("actentra.security").warning(
+                        "Denied unauthorized attempt to clear taint "
+                        "(session_id=%s, principal_id=%s, caller=%s)",
+                        sid,
+                        pid,
+                        principal_desc,
+                    )
                     raise IdentitySecurityError(
-                        "Only authorized operators can clear or reset security taint"
+                        "Only authorized operators with 'taint:clear' scope "
+                        "can clear or reset security taint"
                     )
                 self._session_taints.pop(sid, None)
                 self._store.set_session_taint(sid, "trusted")
