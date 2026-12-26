@@ -2476,10 +2476,25 @@ def _attenuate_delegated_agents(
     base_agents: tuple[str, ...],
     grant_agents: tuple[str, ...],
 ) -> tuple[str, ...]:
-    """Attenuate delegated allowed_agents so a wildcard grant cannot widen a restricted caller."""
+    """Resolve effective allowed_agents for a verified delegation grant.
+
+    `base_agents` is the delegatee's own allowlist and `grant_agents` is the
+    delegator-authorized grant allowlist (validated against the delegator and any
+    parent grant chain in `DelegationRegistry.register_grant()`).
+
+    - Empty `grant_agents` yields `()` (deny-all, never unrestricted).
+    - A wildcard (`"*"`) grant never widens a restricted delegatee to `"*"`.
+    - Explicit `grant_agents` applies the delegated agents so a delegatee
+      (e.g. `bob`) can legitimately act as the delegator (e.g. `alice`) when
+      authorized by a valid grant.
+    """
+    if not grant_agents:
+        return ()
     if "*" in grant_agents:
-        return ("*",) if "*" in base_agents else tuple(base_agents)
-    return tuple(grant_agents)
+        if not base_agents:
+            return ()
+        return ("*",) if "*" in base_agents else tuple(dict.fromkeys(base_agents))
+    return tuple(dict.fromkeys(grant_agents))
 
 
 def resolve_http_caller_context(
