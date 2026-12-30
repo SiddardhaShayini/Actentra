@@ -894,9 +894,26 @@ def verify_audit_trail(
 
 def verify_audit_bundle(
     bundle_path_or_dict: str | Path | dict[str, Any],
+    *,
+    allow_empty: bool = False,
+    expected_head_seq: int | None = None,
+    expected_head_hash: str | None = None,
+    expected_checkpoint_seq: int | None = None,
+    trusted_key_ring: KeyRing | None = None,
+    require_checkpoints: bool = False,
 ) -> AuditTrailVerificationResult:
-    """Independently verify an exported audit bundle completely offline."""
-    bundle: dict[str, Any]
+    """Independently verify an exported audit bundle completely offline.
+
+    Distinguishes a legitimately empty audit history (explicit ``allow_empty=True``
+    or consistent ``integrity`` empty-state metadata) from missing, truncated, or
+    incomplete bundles such as ``{}`` or bare ``{"receipts": []}``.
+
+    Note: an unkeyed hash chain cannot prevent a privileged database writer from
+    rewriting the entire chain. Tamper resistance against privileged writers
+    requires externally anchored, signed checkpoints verified against an
+    out-of-band ``trusted_key_ring``.
+    """
+    bundle: Any
     if isinstance(bundle_path_or_dict, (str, Path)):
         try:
             bundle = json.loads(Path(bundle_path_or_dict).read_text(encoding="utf-8"))
@@ -914,10 +931,99 @@ def verify_audit_bundle(
     else:
         bundle = bundle_path_or_dict
 
-    raw_keys = bundle.get("key_manifest", {})
-    key_ring = KeyRing.from_dict(raw_keys) if raw_keys else KeyRing([])
+    if not isinstance(bundle, dict):
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="RECEIPT_TAMPERING",
+            errors=("Audit bundle root must be a JSON object",),
+        )
 
-    raw_receipts = bundle.get("receipts", [])
+    if "receipts" not in bundle:
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="RECEIPT_TAMPERING",
+            errors=("Audit bundle is missing required 'receipts' field",),
+        )
+
+    raw_receipts = bundle["receipts"]
+    if not isinstance(raw_receipts, list):
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="RECEIPT_TAMPERING",
+            errors=("Audit bundle 'receipts' field must be a list",),
+        )
+
+    if "key_manifest" in bundle and not isinstance(bundle["key_manifest"], dict):
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="CHECKPOINT_TAMPERING",
+            errors=("Audit bundle 'key_manifest' field must be an object",),
+        )
+    raw_keys = bundle.get("key_manifest", {})
+    try:
+        key_ring = (
+            trusted_key_ring
+            if trusted_key_ring is not None
+            else (KeyRing.from_dict(raw_keys) if raw_keys else KeyRing([]))
+        )
+    except (CheckpointError, KeyError, TypeError, ValueError) as exc:
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="CHECKPOINT_TAMPERING",
+            errors=(f"Invalid key_manifest in audit bundle: {exc}",),
+        )
+
+    raw_cps = bundle.get("external_checkpoints", [])
+    if not isinstance(raw_cps, list):
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="CHECKPOINT_TAMPERING",
+            errors=("Audit bundle 'external_checkpoints' field must be a list",),
+        )
+
+    integrity = bundle.get("integrity")
+    if integrity is not None and not isinstance(integrity, dict):
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=0,
+            checkpoints_verified=0,
+            head_seq=0,
+            head_hash=GENESIS_HASH,
+            latest_checkpoint_seq=0,
+            divergence_type="RECEIPT_TAMPERING",
+            errors=("Audit bundle 'integrity' field must be an object",),
+        )
+
     errors: list[str] = []
     expected_seq = 1
     expected_prev = GENESIS_HASH
@@ -925,49 +1031,58 @@ def verify_audit_bundle(
 
     from actentra_core.receipts import _compute_entry_hash
 
-    for r in raw_receipts:
-        seq = int(r["seq"])
-        if seq != expected_seq:
-            errors.append(f"seq {seq}: expected sequence number {expected_seq}")
-        if str(r["prev_hash"]) != expected_prev:
-            errors.append(
-                f"seq {seq}: prev_hash mismatch (expected {expected_prev}, got {r['prev_hash']})"
+    for idx, r in enumerate(raw_receipts, start=1):
+        if not isinstance(r, dict):
+            errors.append(f"receipt[{idx}]: receipt entry must be an object")
+            continue
+        try:
+            seq = int(r["seq"])
+            if seq != expected_seq:
+                errors.append(f"seq {seq}: expected sequence number {expected_seq}")
+            if str(r["prev_hash"]) != expected_prev:
+                errors.append(
+                    f"seq {seq}: prev_hash mismatch "
+                    f"(expected {expected_prev}, got {r['prev_hash']})"
+                )
+            computed = _compute_entry_hash(
+                seq=seq,
+                record_type=str(r["record_type"]),
+                crossing_id=str(r["crossing_id"]),
+                session_id=str(r["session_id"]),
+                canonical_hash=str(r["canonical_hash"]),
+                policy_version=str(r["policy_version"]),
+                verdict=r.get("verdict"),
+                rule_id=r.get("rule_id"),
+                reason=r.get("reason"),
+                risk_tags=tuple(r.get("risk_tags", ())),
+                shadow=bool(r.get("shadow", False)),
+                status=r.get("status"),
+                result_hash=r.get("result_hash"),
+                error=r.get("error"),
+                ts=str(r["ts"]),
+                prev_hash=str(r["prev_hash"]),
+                evidence_status=r.get("evidence_status"),
+                initiating_principal_id=r.get("initiating_principal_id"),
+                effective_principal_id=r.get("effective_principal_id"),
+                delegating_principal_id=r.get("delegating_principal_id"),
+                delegation_grant_id=r.get("delegation_grant_id"),
+                auth_method=r.get("auth_method"),
+                auth_assurance=r.get("auth_assurance"),
+                provenance_digest=r.get("provenance_digest"),
+                taint_level=r.get("taint_level"),
+                claimed_identity=r.get("claimed_identity"),
+                tenant_id=str(r.get("tenant_id", "default")),
             )
-        computed = _compute_entry_hash(
-            seq=seq,
-            record_type=str(r["record_type"]),
-            crossing_id=str(r["crossing_id"]),
-            session_id=str(r["session_id"]),
-            canonical_hash=str(r["canonical_hash"]),
-            policy_version=str(r["policy_version"]),
-            verdict=r.get("verdict"),
-            rule_id=r.get("rule_id"),
-            reason=r.get("reason"),
-            risk_tags=tuple(r.get("risk_tags", ())),
-            shadow=bool(r.get("shadow", False)),
-            status=r.get("status"),
-            result_hash=r.get("result_hash"),
-            error=r.get("error"),
-            ts=str(r["ts"]),
-            prev_hash=str(r["prev_hash"]),
-            evidence_status=r.get("evidence_status"),
-            initiating_principal_id=r.get("initiating_principal_id"),
-            effective_principal_id=r.get("effective_principal_id"),
-            delegating_principal_id=r.get("delegating_principal_id"),
-            delegation_grant_id=r.get("delegation_grant_id"),
-            auth_method=r.get("auth_method"),
-            auth_assurance=r.get("auth_assurance"),
-            provenance_digest=r.get("provenance_digest"),
-            taint_level=r.get("taint_level"),
-            claimed_identity=r.get("claimed_identity"),
-            tenant_id=str(r.get("tenant_id", "default")),
-        )
-        if computed != str(r["entry_hash"]):
+            stored_hash = str(r["entry_hash"])
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"receipt[{idx}]: malformed receipt entry: {exc}")
+            continue
+        if computed != stored_hash:
             errors.append(
-                f"seq {seq}: entry_hash mismatch (computed {computed}, stored {r['entry_hash']})"
+                f"seq {seq}: entry_hash mismatch (computed {computed}, stored {stored_hash})"
             )
-        expected_prev = str(r["entry_hash"])
-        last_hash = str(r["entry_hash"])
+        expected_prev = stored_hash
+        last_hash = stored_hash
         expected_seq += 1
 
     if errors:
@@ -982,8 +1097,140 @@ def verify_audit_bundle(
             errors=tuple(errors),
         )
 
-    raw_cps = bundle.get("external_checkpoints", [])
+    # Validate internal integrity metadata when present
+    if integrity is not None:
+        if integrity.get("ok") is False:
+            return AuditTrailVerificationResult(
+                ok=False,
+                receipts_verified=len(raw_receipts),
+                checkpoints_verified=0,
+                head_seq=len(raw_receipts),
+                head_hash=last_hash,
+                latest_checkpoint_seq=0,
+                divergence_type="RECEIPT_TAMPERING",
+                errors=("Audit bundle integrity metadata reports ok=False",),
+            )
+        is_full_scope = str(bundle.get("tenant_id", "all")) == "all"
+        if is_full_scope:
+            if (
+                "total_records" in integrity
+                and int(integrity["total_records"]) != len(raw_receipts)
+            ):
+                div: DivergenceType = (
+                    "ROLLBACK"
+                    if len(raw_receipts) < int(integrity["total_records"])
+                    else "RECEIPT_TAMPERING"
+                )
+                return AuditTrailVerificationResult(
+                    ok=False,
+                    receipts_verified=len(raw_receipts),
+                    checkpoints_verified=0,
+                    head_seq=len(raw_receipts),
+                    head_hash=last_hash,
+                    latest_checkpoint_seq=0,
+                    divergence_type=div,
+                    errors=(
+                        f"Bundle receipt count mismatch: integrity metadata expects "
+                        f"{integrity['total_records']}, found {len(raw_receipts)}",
+                    ),
+                )
+            if "head_hash" in integrity and str(integrity["head_hash"]) != last_hash:
+                return AuditTrailVerificationResult(
+                    ok=False,
+                    receipts_verified=len(raw_receipts),
+                    checkpoints_verified=0,
+                    head_seq=len(raw_receipts),
+                    head_hash=last_hash,
+                    latest_checkpoint_seq=0,
+                    divergence_type="CHAIN_REWRITE",
+                    errors=(
+                        f"Bundle head_hash mismatch: integrity metadata expects "
+                        f"{integrity['head_hash']}, computed {last_hash}",
+                    ),
+                )
+
+    # Reject unattested empty bundles unless caller explicitly allows empty or
+    # bundle carries consistent empty-history integrity metadata.
+    if len(raw_receipts) == 0 and not allow_empty:
+        attested_empty = (
+            integrity is not None
+            and integrity.get("ok") is True
+            and integrity.get("total_records") == 0
+            and integrity.get("head_hash") == GENESIS_HASH
+        )
+        if not attested_empty and not raw_cps:
+            return AuditTrailVerificationResult(
+                ok=False,
+                receipts_verified=0,
+                checkpoints_verified=0,
+                head_seq=0,
+                head_hash=GENESIS_HASH,
+                latest_checkpoint_seq=0,
+                divergence_type="RECEIPT_TAMPERING",
+                errors=(
+                    "Audit bundle has zero receipts without explicit empty-history attestation "
+                    "(pass allow_empty=True or provide valid empty integrity metadata)",
+                ),
+            )
+
+    # Validate caller-supplied expectations on receipt head
+    if expected_head_seq is not None and len(raw_receipts) != expected_head_seq:
+        div_head: DivergenceType = (
+            "ROLLBACK" if len(raw_receipts) < expected_head_seq else "CHAIN_REWRITE"
+        )
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=len(raw_receipts),
+            checkpoints_verified=0,
+            head_seq=len(raw_receipts),
+            head_hash=last_hash,
+            latest_checkpoint_seq=0,
+            divergence_type=div_head,
+            errors=(
+                f"Bundle head_seq mismatch: expected {expected_head_seq}, "
+                f"found {len(raw_receipts)}",
+            ),
+        )
+    if expected_head_hash is not None and last_hash != expected_head_hash:
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=len(raw_receipts),
+            checkpoints_verified=0,
+            head_seq=len(raw_receipts),
+            head_hash=last_hash,
+            latest_checkpoint_seq=0,
+            divergence_type="CHAIN_REWRITE",
+            errors=(
+                f"Bundle head_hash mismatch: expected {expected_head_hash}, got {last_hash}",
+            ),
+        )
+
     if not raw_cps:
+        if require_checkpoints:
+            return AuditTrailVerificationResult(
+                ok=False,
+                receipts_verified=len(raw_receipts),
+                checkpoints_verified=0,
+                head_seq=len(raw_receipts),
+                head_hash=last_hash,
+                latest_checkpoint_seq=0,
+                divergence_type="MISSING_CHECKPOINTS",
+                errors=("Audit bundle is missing required external checkpoints",),
+            )
+        if expected_checkpoint_seq is not None and expected_checkpoint_seq != 0:
+            return AuditTrailVerificationResult(
+                ok=False,
+                receipts_verified=len(raw_receipts),
+                checkpoints_verified=0,
+                head_seq=len(raw_receipts),
+                head_hash=last_hash,
+                latest_checkpoint_seq=0,
+                divergence_type="MISSING_CHECKPOINTS",
+                errors=(
+                    f"Expected checkpoint sequence {expected_checkpoint_seq}, "
+                    "but bundle contains no external checkpoints",
+                ),
+            )
         return AuditTrailVerificationResult(
             ok=True,
             receipts_verified=len(raw_receipts),
@@ -993,16 +1240,39 @@ def verify_audit_bundle(
             latest_checkpoint_seq=0,
         )
 
-    checkpoints = [SignedCheckpoint.from_dict(c) for c in raw_cps]
+    checkpoints: list[SignedCheckpoint] = []
     anchor = MemoryCheckpointAnchor()
-    for cp in checkpoints:
-        anchor.save_checkpoint(cp)
+    try:
+        for c in raw_cps:
+            if not isinstance(c, dict):
+                raise CheckpointError("Checkpoint entry must be a JSON object")
+            cp = SignedCheckpoint.from_dict(c)
+            anchor.save_checkpoint(cp)
+            checkpoints.append(cp)
+    except (CheckpointError, KeyError, TypeError, ValueError) as exc:
+        return AuditTrailVerificationResult(
+            ok=False,
+            receipts_verified=len(raw_receipts),
+            checkpoints_verified=len(checkpoints),
+            head_seq=len(raw_receipts),
+            head_hash=last_hash,
+            latest_checkpoint_seq=checkpoints[-1].checkpoint_seq if checkpoints else 0,
+            divergence_type="CHECKPOINT_TAMPERING",
+            errors=(f"Invalid checkpoint sequence in audit bundle: {exc}",),
+        )
 
     expected_prev_cp = GENESIS_CHECKPOINT_HASH
+    prev_cp_head_seq = 0
     divergence: DivergenceType | None = None
     for cp in checkpoints:
         if cp.prev_checkpoint_hash != expected_prev_cp:
             errors.append(f"Checkpoint #{cp.checkpoint_seq}: prev_checkpoint_hash mismatch")
+            divergence = divergence or "CHECKPOINT_TAMPERING"
+        if cp.head_seq < prev_cp_head_seq:
+            errors.append(
+                f"Checkpoint #{cp.checkpoint_seq}: head_seq decreased "
+                f"(previous {prev_cp_head_seq}, current {cp.head_seq})"
+            )
             divergence = divergence or "CHECKPOINT_TAMPERING"
         ok_sig, sig_err = verify_checkpoint(cp, key_ring)
         if not ok_sig:
@@ -1011,14 +1281,26 @@ def verify_audit_bundle(
             )
             divergence = divergence or "SIGNATURE_FORGERY"
         expected_prev_cp = cp.compute_checkpoint_hash()
+        prev_cp_head_seq = cp.head_seq
 
     latest_cp = checkpoints[-1]
+    if expected_checkpoint_seq is not None and latest_cp.checkpoint_seq != expected_checkpoint_seq:
+        errors.append(
+            f"Checkpoint sequence mismatch: expected {expected_checkpoint_seq}, "
+            f"got {latest_cp.checkpoint_seq}"
+        )
+        divergence = divergence or (
+            "ROLLBACK"
+            if latest_cp.checkpoint_seq < expected_checkpoint_seq
+            else "CHECKPOINT_TAMPERING"
+        )
+
     if len(raw_receipts) < latest_cp.head_seq:
         errors.append(
             f"Bundle receipts truncated: has {len(raw_receipts)}, "
             f"checkpoint requires {latest_cp.head_seq}"
         )
-        divergence = "ROLLBACK"
+        divergence = divergence or "ROLLBACK"
 
     for cp in checkpoints:
         if cp.head_seq > 0 and cp.head_seq <= len(raw_receipts):
@@ -1028,7 +1310,7 @@ def verify_audit_bundle(
                     f"Audit rewrite detected at seq={cp.head_seq}: "
                     f"checkpoint head is {cp.head_hash}, bundle receipt is {r['entry_hash']}"
                 )
-                divergence = "CHAIN_REWRITE"
+                divergence = divergence or "CHAIN_REWRITE"
 
     return AuditTrailVerificationResult(
         ok=len(errors) == 0,
